@@ -139,6 +139,16 @@ class Store:
     def exists(self, lease_id):
         return os.path.exists(os.path.join(self.leases, lease_id + ".json"))
 
+    def remove_lease_files(self, lease_id, *, include_lock=False):
+        if not LEASE_ID_RE.fullmatch(lease_id or ""):
+            raise Usage(f"bad cabin id {lease_id!r}", "motel cabin ls")
+        targets = [os.path.join(self.leases, lease_id + ".json")]
+        if include_lock:
+            targets.append(os.path.join(self.leases, lease_id + ".lock"))
+        for path in targets:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
     def ledger(self, event, **fields):
         """Append-only guest book. Callers pass only IDs, states and sanitized codes."""
         line = json.dumps({"ts": iso(self.clock()), "event": event, "host": self.host_id, **fields}, sort_keys=True)

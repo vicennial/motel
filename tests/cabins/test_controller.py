@@ -1041,3 +1041,48 @@ def test_a_read_that_never_stops_being_rate_limited_ends_pending_not_in_an_excep
     world.hz.fail[("GET", f"/firewalls/{view['firewall_id']}")] = [ApiError(429, "rate_limit_exceeded")] * 1000
     out = c.checkout(view["lease_id"])
     assert out["state"] == "cleanup_pending" and out["cleanup"]["firewall"].startswith("pending")
+
+
+def test_reap_prunes_old_released_records_only_when_inventory_is_complete_and_clean(world):
+    c = world.controller()
+    old_id = world.checkin(c, task="old")["lease_id"]
+    assert c.checkout(old_id)["state"] == "released"
+    world.clock.advance(days=6)
+    fresh_id = world.checkin(c, task="fresh")["lease_id"]
+    assert c.checkout(fresh_id)["state"] == "released"
+    world.clock.advance(days=2)  # old_id is 8 days old; fresh_id is 2 days old
+
+    # Dry run never deletes released records
+    dry = c.reap(apply=False)
+    assert "pruned_released" not in dry and world.store.exists(old_id) and world.store.exists(fresh_id)
+
+    # Incomplete provider inventory never prunes released records
+    world.hz.fail[("GET", "/servers")] = [ApiError(503, "down")]
+    incomplete = c.reap(apply=True)
+    assert incomplete["provider"]["inventory"] == "unavailable"
+    assert "pruned_released" not in incomplete and world.store.exists(old_id)
+
+    # Complete clean inventory prunes >7d released record and keeps <7d released record
+    out = c.reap(apply=True)
+    assert out["provider"]["inventory"] == "complete"
+    assert out.get("pruned_released") == 1
+    assert not world.store.exists(old_id)
+    assert world.store.exists(fresh_id)
+
+
+def test_reap_never_prunes_released_record_referenced_by_provider_orphan(world):
+    c = world.controller()
+    lid = world.checkin(c, task="ghost")["lease_id"]
+    rec = world.store.load(lid)
+    assert c.checkout(lid)["state"] == "released"
+    # Simulate a provider resource reappearing with that lease label
+    world.hz.servers[999999] = {
+        "id": 999999, "name": rec["name"], "status": "running",
+        "labels": {"managed-by": "motel", "role": "cabin", "controller": str(world.store.host_id), "lease": lid},
+    }
+    world.clock.advance(days=10)
+    out = c.reap(apply=True)
+    assert out["provider"]["inventory"] == "complete"
+    assert any(o["lease"] == lid for o in out["orphans"])
+    assert "pruned_released" not in out
+    assert world.store.exists(lid)

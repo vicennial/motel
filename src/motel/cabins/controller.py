@@ -94,6 +94,7 @@ MAX_WAIT_STEPS = 80                          # a stuck clock cannot spin forever
 REAP_BUDGET = timedelta(seconds=60)
 REAP_SERVER_WAIT = timedelta(seconds=45)
 REAP_PASS_BUDGET = timedelta(minutes=10)
+RELEASED_RETENTION = timedelta(days=7)
 TRANSIENT_CODES = frozenset({"resource_in_use", "locked", "conflict", "rate_limit_exceeded", "timeout"})
 CLEANUP_ITEMS = ("server", "primary_ip", "firewall", "volume", "auth_key", "tailnet_node")
 LIVE_STATES = ("intent", "creating_firewall", "creating_volume", "creating_server", "bootstrapping", "active",
@@ -1430,9 +1431,42 @@ class Controller:
         if result["deferred"]:
             result["warnings"].append(f"{len(result['deferred'])} lease(s) left for the next pass (time budget)")
         if apply:
+            if result["provider"]["inventory"] == "complete":
+                pruned = self._prune_released(records, result["orphans"], now)
+                if pruned:
+                    result["pruned_released"] = pruned
             self.store.cache_drop()
             self.store.clean_scratch()
         return result
+
+    def _prune_released(self, records, orphans, now) -> int:
+        """Drop released lease files older than RELEASED_RETENTION once provider inventory proves no orphan matches."""
+        orphan_leases = {o.get("lease") for o in orphans if o.get("lease")}
+        pruned = 0
+        for rec in records:
+            if rec.get("state") != "released":
+                continue
+            lid = rec.get("lease_id")
+            if not lid or lid in orphan_leases:
+                continue
+            ts = parse_iso(rec.get("released_at")) or parse_iso(rec.get("updated_at"))
+            if ts is None or now - ts < RELEASED_RETENTION:
+                continue
+            try:
+                removed = False
+                with self.store.lease_lock(lid):
+                    fresh = self.store.load(lid)
+                    if fresh.get("state") == "released":
+                        self.store.remove_lease_files(lid, include_lock=False)
+                        removed = True
+                if removed:
+                    self.store.remove_lease_files(lid, include_lock=True)
+                    pruned += 1
+            except (Busy, NotFound, OSError):
+                continue
+        if pruned:
+            self.store.ledger("reap_pruned_released", count=pruned)
+        return pruned
 
     def _reap_reason(self, rec, now, result, apply=False):
         lid, state = rec["lease_id"], rec["state"]

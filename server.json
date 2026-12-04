@@ -8,13 +8,13 @@
     "url": "https://github.com/vicennial/motel",
     "source": "github"
   },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "motel",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "uvx",
       "packageArguments": [
         { "type": "positional", "value": "mcp" }

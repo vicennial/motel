@@ -5,6 +5,21 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
+### Added
+- `motel cabin ls --all`: `motel cabin ls` now hides historical `released` cabins by default (matching `motel ls` for
+  rooms) and reports how many released cabins were hidden; pass `--all` to view them.
+- `motel cabin run --clean-sync`: opt-in mirror sync (`rsync --delete --delete-excluded`) for `motel cabin run --cabin ID`
+  (and standalone `run`) so reused cabins do not retain stale deleted files from earlier worktrees (already the default
+  for `--pool`).
+
+### Fixed
+- `motel cabin ssh` and `motel cabin run` now forward `SIGTERM` to their child `/usr/bin/ssh` / `/usr/bin/rsync`
+  process so timing out or terminating the wrapper does not leave orphaned SSH processes behind.
+- `motel-desk cabin reap --apply` now prunes `released` lease files older than 7 days when provider inventory is
+  complete and confirms no orphan references them, keeping `/var/lib/motel/cabins/leases` bounded under heavy CI use.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added
