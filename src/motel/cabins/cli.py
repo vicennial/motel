@@ -25,9 +25,11 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from motel.cabins.config import CONFIG_FILE, DESK
@@ -108,6 +110,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="run in this existing cabin: sync and run only, no checkin and no checkout")
     p.add_argument("--pool", default=None, metavar="NAME",
                    help="opt-in per-user warm pool: reuse a matching idle cabin or check in a new one and keep it warm")
+    p.add_argument("--clean-sync", action="store_true",
+                   help="delete stale files in ~/work not present in this worktree (always on with --pool)")
     p_pool = sub.add_parser("pool", allow_abbrev=False, help="manage opt-in per-user warm cabin pools (ls, drain)")
     pool_sub = p_pool.add_subparsers(dest="pool_verb", required=True, parser_class=CabinParser, metavar="ACTION")
     p_pls = pool_sub.add_parser("ls", parents=[common], allow_abbrev=False,
@@ -117,7 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
                                    help="check out every idle cabin in a pool (or all pools)")
     p_pdrain.add_argument("pool_name", nargs="?", default=None, metavar="NAME", help="pool name (omit for all pools)")
     sub.add_parser("checkin", parents=[launch, common], allow_abbrev=False, help="take a cabin; prints its id")
-    sub.add_parser("ls", parents=[common], allow_abbrev=False, help="list your cabins")
+    p_ls = sub.add_parser("ls", parents=[common], allow_abbrev=False,
+                          help="list your active cabins (--all includes released history)")
+    p_ls.add_argument("--all", action="store_true", help="include released cabins from history")
     sub.add_parser("images", parents=[common], allow_abbrev=False, help="list the baked images you can start a cabin from")
     sub.add_parser("doctor", parents=[common], allow_abbrev=False, help="check the cabin setup (your cabins only)")
     p = sub.add_parser("status", parents=[common], allow_abbrev=False, help="show one cabin")
@@ -350,11 +356,67 @@ class Cli:
             if os.path.exists(path):
                 os.unlink(path)
 
+    def _run_transport(self, argv, *, input=None, cwd=None, env=None):
+        """Run an ssh/rsync child, forwarding SIGTERM so timing out or killing motel does not orphan ssh."""
+        if self.runner is not subprocess.run:
+            kw = {"check": False}
+            if input is not None:
+                kw["input"] = input
+            if cwd is not None:
+                kw["cwd"] = cwd
+            if env is not None:
+                kw["env"] = env
+            return self.runner(argv, **kw)
+        popen_kw = {}
+        if input is not None:
+            popen_kw["stdin"] = subprocess.PIPE
+        if cwd is not None:
+            popen_kw["cwd"] = cwd
+        if env is not None:
+            popen_kw["env"] = env
+        proc = subprocess.Popen(argv, **popen_kw)
+        in_main = threading.current_thread() is threading.main_thread()
+        prev_term = None
+        term_count = [0]
+
+        def _forward_sigterm(_signum, _frame):
+            term_count[0] += 1
+            try:
+                if term_count[0] == 1:
+                    proc.terminate()
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+
+        if in_main:
+            prev_term = signal.signal(signal.SIGTERM, _forward_sigterm)
+        try:
+            if input is not None:
+                proc.communicate(input)
+            else:
+                proc.wait()
+        except BaseException:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except OSError:
+                    pass
+            raise
+        finally:
+            if in_main and prev_term is not None:
+                signal.signal(signal.SIGTERM, prev_term)
+        return subprocess.CompletedProcess(argv, proc.returncode)
+
     def sync(self, cabin: str, view: dict, *, delete: bool = False) -> int:
         """rsync the current git worktree (tracked + untracked-not-ignored) into ~/work on the cabin.
 
-        With ``delete=True`` (used for pooled warm runs), removes stale files in ``~/work`` that are not in the
-        current worktree so artifacts from a previous job do not leak.
+        With ``delete=True`` (used for pooled warm runs and ``--clean-sync``), removes stale files in ``~/work``
+        that are not in the current worktree so artifacts from a previous job do not leak.
         """
         files = worktree_files(self.cwd, self.runner)
         cfg = self.ssh_cfg(cabin)
@@ -367,13 +429,13 @@ class Cli:
             payload = b"".join(f.encode("utf-8", "surrogateescape") + b"\0" for f in files)
             argv = ["/usr/bin/rsync", "-a", "--from0", "--files-from=-", "-e", f"/usr/bin/ssh -F {shlex.quote(cfg)}",
                     "./", f"{view['name']}:{REMOTE_DIR}/"]
-        proc = self.runner(argv, input=payload, cwd=self.cwd, check=False, env=SAFE_ENV)
+        proc = self._run_transport(argv, input=payload, cwd=self.cwd, env=SAFE_ENV)
         return proc.returncode
 
     def remote_run(self, cabin: str, view: dict, command) -> int:
         cfg = self.ssh_cfg(cabin)
         argv = ["/usr/bin/ssh", "-F", cfg, "-T", "--", view["name"], "motel-guest run " + encode_job(command)]
-        return self.runner(argv, check=False).returncode
+        return self._run_transport(argv).returncode
 
     def result_line(self, args, cabin, result, *, kept, offer=None, done=None, pool=None, pool_hit=None) -> None:
         """``run --json``: one final JSON object on stdout, on a line of its own after the command's own output."""
@@ -418,7 +480,7 @@ class Cli:
         result = EXIT_ERROR
         done = None
         try:
-            sync_rc = self.sync(cabin, view)
+            sync_rc = self.sync(cabin, view, delete=bool(getattr(args, "clean_sync", False)))
             if sync_rc != 0:
                 self.say(f"syncing the worktree failed (rsync exit {sync_rc}). Try: motel cabin ssh {cabin}")
                 result = sync_rc
@@ -446,7 +508,7 @@ class Cli:
             view["name"]
         except (OSError, ValueError, KeyError, TypeError):
             raise NotFound(f"no usable receipt for cabin {cabin}", "motel cabin ls") from None
-        sync_rc = self.sync(cabin, view)
+        sync_rc = self.sync(cabin, view, delete=bool(getattr(args, "clean_sync", False)))
         if sync_rc != 0:
             self.say(f"syncing the worktree failed (rsync exit {sync_rc}). Try: motel cabin ssh {cabin}")
             result = sync_rc
@@ -519,6 +581,13 @@ class Cli:
             return rc
         if doc.get("ok") is False or rc not in (0, 9):
             return self.fail(rc, doc, want_json)
+        if verb == "ls" and not getattr(args, "all", False) and isinstance(doc.get("cabins"), list):
+            all_cabins = doc["cabins"]
+            live_cabins = [c for c in all_cabins if c.get("state") != "released"]
+            hidden_released = len(all_cabins) - len(live_cabins)
+            doc = dict(doc, cabins=live_cabins)
+            if hidden_released:
+                doc["released_hidden"] = hidden_released
         if verb == "checkout" and isinstance(doc.get("cabin"), dict) and not doc["cabin"].get("receipt"):
             doc["cabin"]["receipt"] = self.receipt_of(doc["cabin"])      # a desk that predates receipts
         if want_json:
@@ -572,8 +641,7 @@ def main(argv=None, **kw) -> int:
             with open(os.path.join(cli.cabin_dir(args.cabin), "receipt.json"), encoding="utf-8") as handle:
                 alias = json.load(handle)["name"]
             tail = ["motel-guest run " + encode_job(command, cwd=REMOTE_DIR)] if command else []
-            return cli.runner(["/usr/bin/ssh", "-F", cfg, *(["-T"] if command else []), "--", alias, *tail],
-                              check=False).returncode
+            return cli._run_transport(["/usr/bin/ssh", "-F", cfg, *(["-T"] if command else []), "--", alias, *tail]).returncode
         if args.verb == "images":
             return cli.images(want_json)
         if args.verb == "pool":

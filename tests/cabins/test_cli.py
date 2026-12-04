@@ -543,3 +543,116 @@ def test_a_desk_call_sudo_never_ran_does_not_send_the_user_back_to_the_failing_c
         assert "allow_users" in doc["error"] and "allow_users in /etc/motel/motel.toml" in doc["hint"]
     else:
         assert doc["error"] == "unreadable front desk reply"            # a reply that is not JSON keeps the old answer
+
+
+def test_ls_hides_released_cabins_by_default_and_shows_them_with_all(tmp_path):
+    released = dict(VIEW, lease_id="old-cabin-111111111111", state="released")
+
+    class MixedRunner(Runner):
+        def __call__(self, argv, **kw):
+            if argv[:2] == ["/usr/bin/sudo", "-n"] and argv[4] == "ls":
+                return Proc(0, json.dumps({
+                    "schema": "motel/v1", "ok": True,
+                    "cabins": [VIEW, released],
+                    "orphans": [],
+                    "provider": {"inventory": "complete", "error": None},
+                    "verified_empty": False,
+                }).encode())
+            return super().__call__(argv, **kw)
+
+    rc, out, _e, _r = main(tmp_path, ["ls"], runner=MixedRunner())
+    assert rc == 0 and LEASE in out and "old-cabin-111111111111" not in out
+    assert "1 released cabin(s) hidden; pass --all to view" in out
+
+    rc, out, _e, _r = main(tmp_path, ["ls", "--json"], runner=MixedRunner())
+    doc = json.loads(out)
+    assert rc == 0 and [c["lease_id"] for c in doc["cabins"]] == [LEASE]
+    assert doc["released_hidden"] == 1
+
+    rc, out, _e, _r = main(tmp_path, ["ls", "--all"], runner=MixedRunner())
+    assert rc == 0 and LEASE in out and "old-cabin-111111111111" in out
+    assert "hidden" not in out
+
+    rc, out, _e, _r = main(tmp_path, ["ls", "--all", "--json"], runner=MixedRunner())
+    doc = json.loads(out)
+    assert rc == 0 and len(doc["cabins"]) == 2 and "released_hidden" not in doc
+
+
+def test_ls_only_released_shows_no_active_cabins_note(tmp_path):
+    released = dict(VIEW, lease_id="old-cabin-222222222222", state="released")
+
+    class OnlyReleased(Runner):
+        def __call__(self, argv, **kw):
+            if argv[:2] == ["/usr/bin/sudo", "-n"] and argv[4] == "ls":
+                return Proc(0, json.dumps({
+                    "schema": "motel/v1", "ok": True,
+                    "cabins": [released],
+                    "orphans": [],
+                    "provider": {"inventory": "complete", "error": None},
+                    "verified_empty": True,
+                }).encode())
+            return super().__call__(argv, **kw)
+
+    rc, out, _e, _r = main(tmp_path, ["ls"], runner=OnlyReleased())
+    assert rc == 0 and "no active cabins (1 released; pass --all to view)" in out
+
+
+def test_run_cabin_clean_sync_uses_rsync_delete(tmp_path):
+    main(tmp_path, ["checkin"])
+    rc, _out, _err, runner = main(tmp_path, ["run", "--cabin", LEASE, "--clean-sync", "--", "pytest"])
+    assert rc == 0
+    rsync_calls = [argv for argv, _kw in runner.calls if argv[0] == "/usr/bin/rsync"]
+    assert len(rsync_calls) == 1
+    assert "--delete" in rsync_calls[0] and "--delete-excluded" in rsync_calls[0]
+
+    rc2, _out2, _err2, runner2 = main(tmp_path, ["run", "--cabin", LEASE, "--", "pytest"])
+    assert rc2 == 0
+    rsync_calls2 = [argv for argv, _kw in runner2.calls if argv[0] == "/usr/bin/rsync"]
+    assert len(rsync_calls2) == 1
+    assert "--delete" not in rsync_calls2[0] and "--files-from=-" in rsync_calls2[0]
+
+
+def test_run_transport_forwards_sigterm_to_child_process(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    pid_file = tmp_path / "child.pid"
+    wrapper_code = f"""
+import sys
+from motel.cabins.cli import Cli
+c = Cli()
+child = [
+    sys.executable, "-c",
+    "import os, time, pathlib; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)",
+]
+sys.exit(c._run_transport(child).returncode)
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    proc = subprocess.Popen([sys.executable, "-c", wrapper_code], env=env)
+    try:
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            assert time.monotonic() < deadline, "child did not write pid file"
+            time.sleep(0.05)
+        child_pid = int(pid_file.read_text().strip())
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child_pid, signal.SIGKILL)
+            raise AssertionError(f"child process {child_pid} survived SIGTERM to wrapper")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

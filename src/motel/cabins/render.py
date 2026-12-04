@@ -104,10 +104,17 @@ def render(verb: str, doc: dict) -> str:
         if hidden:
             lines.append(f"WARNING: {hidden} orphan resource(s) need operator review; details restricted")
         pending = (doc.get("global") or {}).get("live_or_pending_cabins", 0)
+        released_hidden = doc.get("released_hidden", 0)
         if not doc["cabins"] and pending:
             lines.append(f"{pending} live or pending cabin(s) exist; details restricted")
-        if not doc["cabins"] and doc.get("verified_empty") is True:
-            lines.append("no cabins (provider inventory complete)")
+        if not doc["cabins"] and not pending:
+            if released_hidden:
+                suffix = " (provider inventory complete)" if doc.get("verified_empty") is True else ""
+                lines.append(f"no active cabins ({released_hidden} released; pass --all to view){suffix}")
+            elif doc.get("verified_empty") is True:
+                lines.append("no cabins (provider inventory complete)")
+        elif released_hidden:
+            lines.append(f"({released_hidden} released cabin(s) hidden; pass --all to view)")
         return "\n".join(lines)
     if verb == "setup":
         return "\n".join(f"{k}: {v}" for k, v in doc.items() if k not in ("schema", "ok"))
