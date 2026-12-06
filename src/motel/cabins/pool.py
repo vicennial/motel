@@ -26,6 +26,7 @@ from motel.cabins.errors import (
     EXIT_INCOMPLETE,
     EXIT_NOT_FOUND,
     EXIT_OK,
+    Busy,
     ConfigError,
     Prerequisite,
     Usage,
@@ -399,6 +400,22 @@ class PoolStore:
             os.close(fd)
 
 
+@contextmanager
+def exclusive_pool(root: str, name: str):
+    """Serialize submissions from local and SSH clients using the same controller state."""
+    store = PoolStore(root)
+    directory = store._ensure_pool_dir(validate_pool_name(name))
+    fd = _open_lockfile(os.path.join(directory, "submission.lock"))
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(f"pool {name} is already running a job", f"motel cabin pool ls {name}") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def _has_access_files(cli, lease_id: str) -> bool:
     cdir = cli.cabin_dir(lease_id)
     return os.path.isfile(os.path.join(cdir, "ssh_config")) and os.path.isfile(os.path.join(cdir, "id_ed25519"))
@@ -420,6 +437,7 @@ def run_pooled(cli, args) -> int:
     store = PoolStore(cli.pools_root)
     want_json = bool(getattr(args, "json", False))
     started = cli.monotonic()
+    exclusive = getattr(args, "exclusive", False)
 
     selected_view = None
     lock: CabinLock | None = None
@@ -433,8 +451,10 @@ def run_pooled(cli, args) -> int:
             continue
         candidate_lock = store.try_lock_cabin(pool_name, lease_id)
         if candidate_lock is None:
+            if exclusive:
+                raise Busy(f"pool {pool_name} is already running a job", f"motel cabin pool ls {pool_name}")
             continue
-        if not _has_access_files(cli, lease_id):
+        if not exclusive and not _has_access_files(cli, lease_id):
             _prune_locked(store, pool_name, lease_id, candidate_lock)
             continue
         rc, doc = cli.desk_call(["status", lease_id])
@@ -444,7 +464,15 @@ def run_pooled(cli, args) -> int:
         view = doc.get("cabin") if (rc == EXIT_OK and isinstance(doc, dict)) else None
         if not isinstance(view, dict):
             candidate_lock.release()
+            if exclusive:
+                failure = doc if isinstance(doc, dict) and doc.get("ok") is False else {
+                    "ok": False, "error": "could not verify existing cabin", "hint": f"motel cabin status {lease_id}",
+                }
+                return cli.fail(rc or EXIT_INCOMPLETE, failure, want_json)
             continue
+        if exclusive and view.get("state") != "released" and not _has_access_files(cli, lease_id):
+            candidate_lock.release()
+            raise Prerequisite(f"access files missing for pooled cabin {lease_id}", f"motel cabin status {lease_id}")
         usable, _reason, should_prune = evaluate_live(view, cli.clock())
         if not usable:
             if should_prune:

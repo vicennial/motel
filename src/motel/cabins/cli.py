@@ -45,8 +45,9 @@ from motel.cabins.errors import (
     Usage,
 )
 from motel.cabins.guestchan import ssh_options
-from motel.cabins.pool import pool_drain, pool_ls, pools_root, run_pooled
+from motel.cabins.pool import exclusive_pool, pool_drain, pool_ls, pools_root, run_pooled, validate_pool_name
 from motel.cabins.render import render
+from motel.cabins.shared import controller_pool
 from motel.cabins.util import LEASE_ID_RE, SCHEMA, TASK_RE, parse_duration, parse_size_gb, utcnow
 from motel.errors import NOT_ALLOWED_HINT, NOT_INSTALLED_HINT
 from motel.receipts import cabin_receipt, render_cabin_receipt
@@ -93,6 +94,9 @@ class CabinParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     common = CabinParser(add_help=False, allow_abbrev=False)
     common.add_argument("--json", action="store_true", help="machine-readable output")
+    controller = CabinParser(add_help=False, allow_abbrev=False)
+    controller.add_argument("--controller", metavar="SSH_ALIAS",
+                            help="use a trusted controller account over OpenSSH")
     launch = CabinParser(add_help=False, allow_abbrev=False)
     launch.add_argument("--type", dest="server_type", default=None, help="server type (default: the first allowed)")
     launch.add_argument("--for", dest="ttl", default=None, help="checkout time from now, e.g. 90m, 2h (default 2h)")
@@ -103,21 +107,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = CabinParser(prog="motel cabin", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                          description=HELP_DESCRIPTION, epilog=HELP_EXAMPLES)
     sub = parser.add_subparsers(dest="verb", required=True, parser_class=CabinParser, metavar="VERB")
-    p = sub.add_parser("run", parents=[launch, common], allow_abbrev=False,
+    p = sub.add_parser("run", parents=[launch, common, controller], allow_abbrev=False,
                        help="check in, sync this git worktree, run CMD, check out (unless --keep or --pool)")
     p.add_argument("--keep", action="store_true", help="do not check out afterwards")
     p.add_argument("--cabin", default=None, metavar="ID",
                    help="run in this existing cabin: sync and run only, no checkin and no checkout")
     p.add_argument("--pool", default=None, metavar="NAME",
                    help="opt-in per-user warm pool: reuse a matching idle cabin or check in a new one and keep it warm")
+    p.add_argument("--exclusive", action="store_true", help="allow one job at a time in this pool")
     p.add_argument("--clean-sync", action="store_true",
                    help="delete stale files in ~/work not present in this worktree (always on with --pool)")
     p_pool = sub.add_parser("pool", allow_abbrev=False, help="manage opt-in per-user warm cabin pools (ls, drain)")
     pool_sub = p_pool.add_subparsers(dest="pool_verb", required=True, parser_class=CabinParser, metavar="ACTION")
-    p_pls = pool_sub.add_parser("ls", parents=[common], allow_abbrev=False,
+    p_pls = pool_sub.add_parser("ls", parents=[common, controller], allow_abbrev=False,
                                 help="list pooled cabins with live state and lock status")
     p_pls.add_argument("pool_name", nargs="?", default=None, metavar="NAME", help="pool name (omit for all pools)")
-    p_pdrain = pool_sub.add_parser("drain", parents=[common], allow_abbrev=False,
+    p_pdrain = pool_sub.add_parser("drain", parents=[common, controller], allow_abbrev=False,
                                    help="check out every idle cabin in a pool (or all pools)")
     p_pdrain.add_argument("pool_name", nargs="?", default=None, metavar="NAME", help="pool name (omit for all pools)")
     sub.add_parser("checkin", parents=[launch, common], allow_abbrev=False, help="take a cabin; prints its id")
@@ -464,6 +469,9 @@ class Cli:
             raise Usage("nothing to run: put the command after --", "motel cabin run -- make test")
         if args.pool is not None and (args.cabin or args.keep):
             raise Usage("--pool cannot be combined with --cabin or --keep", "motel cabin run --pool NAME -- CMD")
+        if getattr(args, "exclusive", False):
+            with exclusive_pool(self.pools_root, args.pool):
+                return run_pooled(self, args)
         if args.cabin:
             return self.run_in(args)
         if args.pool is not None:
@@ -621,6 +629,11 @@ def main(argv=None, **kw) -> int:
         if command and args.verb not in ("run", "ssh"):
             raise Usage("only `run` and `ssh` take a command after --")
         args.command = command
+        if alias := getattr(args, "controller", None):
+            if args.verb == "run":
+                validate_pool_name(args.pool)
+                return controller_pool(cli, alias, args, worktree_files(cli.cwd, cli.runner))
+            return controller_pool(cli, alias, args)
         if args.verb == "run":
             return cli.run(args)
         if args.verb == "checkin":

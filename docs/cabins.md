@@ -417,3 +417,45 @@ The sudoers rule for ordinary users must pin **each** user verb on the cabin des
 never be `motel-desk cabin *`: `setup`, `reap` and `resolve` are operator commands (root, or an administrator
 using `sudo motel-desk cabin ...`), and the housekeeping timer calls `motel-desk cabin reap --apply`.
 `motel.cabins.desk.USER_VERBS` is the list to render from.
+
+### Share one warm pool with another trusted machine
+
+Run the desk on one controller. Install the same Motel version on the client and controller.
+Configure an OpenSSH host alias for an authorized controller Unix account. Use a private network
+such as Tailscale, verify the controller host key independently, and place the alias and verified
+key in the client's SSH configuration and known hosts. The client account needs only its usual
+SSH login key. Keep provider credentials, cabin keys, pool state and the controller's standard
+desk permissions on the controller.
+
+Use a dedicated Unix account for remote access. The SSH login grants that account's OS
+permissions to the client. Give access only to clients you would trust with that account.
+Keep the account's pool state on local disk. The account must have `motel`, `git` and `rsync`
+on its noninteractive PATH. Use the same account and state directory for controller-local jobs.
+
+```sh
+# Controller-local, as the pool owner
+motel cabin run --pool ci --exclusive -- make test
+
+# Another machine, using the configured SSH host alias
+motel cabin run --controller cabin-controller --pool ci -- make test
+motel cabin pool ls --controller cabin-controller ci
+motel cabin pool drain --controller cabin-controller ci
+```
+
+The client copies the same Git-selected worktree files used by local runs to a private, per-run
+controller directory. The controller copies those files to the cabin and runs the command there.
+SSH uses strict host verification and disables forwarding. An unreachable controller fails the
+request. The client does not allocate a local cabin.
+
+Remote runs use `--exclusive` automatically. Use it for every controller-local submission
+to the shared pool as well. This holds one exclusive lock through selection, checkin, sync and
+execution. A simultaneous submission returns exit 4. Retry after the first job finishes to use
+its warm cabin. Use one pool name and the same type, image and disk options to reuse the same
+cabin. A different shape is a separate lease, subject to the controller's caps. Set
+`max_concurrent = 1` when you want a hard limit of one billable cabin across all pools.
+
+The existing cabin access mode still applies to the controller-to-cabin leg. With
+`ssh-allowlist`, only the controller's exact public addresses are allowed. With `tailscale`,
+only the controller's approved tailnet addresses need access to the cabin. The remote client
+needs TCP/22 to the controller only. For housekeeping, include `/tmp/motel-pool.*` in the
+controller's usual stale temporary directory policy. A lost connection can leave staging behind.
