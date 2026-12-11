@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from helpers import SERVER, Fixture
-from motel.errors import Guard
+from motel.errors import Guard, ProviderError
 from motel.providers.local import LocalProvider
 from motel.rooms import Rooms
 from test_local_provider import Runner
@@ -20,6 +20,27 @@ def local_fixture():
 
 
 class LocalIdTest(unittest.TestCase):
+    def test_housekeeping_never_claims_an_unrecorded_image_after_checkin_fails(self):
+        fx = local_fixture()
+        self.addCleanup(fx.close)
+        img = Path(fx.provider.dir, "l1.img")
+        img.write_bytes(b"existing disk")
+        with self.assertRaises(ProviderError) as failure:
+            fx.checkin(10)
+        self.assertIsNone(fx.ctx.store.floor_by_volume("l1"))
+        self.assertFalse(img.with_suffix(".json").exists())
+
+        for _ in range(2):
+            fx.later(minutes=16)
+            report = fx.rooms.reap(True)
+            self.assertFalse(report["errors"] or report["refused"], report)
+            self.assertEqual(img.read_bytes(), b"existing disk")
+            self.assertIsNone(fx.ctx.store.floor_by_volume("l1"))
+            self.assertFalse(img.with_suffix(".json").exists())
+        self.assertFalse(any("--find" in call and str(img) in call for call in fx.provider.run.calls))
+        self.assertFalse(failure.exception.indeterminate)
+        self.assertIsNone(failure.exception.volume_id)
+
     def test_ids_are_monotonic_even_after_deleting_the_newest_volume(self):
         fx = local_fixture()
         self.addCleanup(fx.close)

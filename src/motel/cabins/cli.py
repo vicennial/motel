@@ -39,13 +39,14 @@ from motel.cabins.errors import (
     EXIT_INCOMPLETE,
     EXIT_NOT_SET_UP,
     EXIT_OK,
+    Busy,
     Fail,
     NotFound,
     Prerequisite,
     Usage,
 )
 from motel.cabins.guestchan import ssh_options
-from motel.cabins.pool import pool_drain, pool_ls, pools_root, run_pooled
+from motel.cabins.pool import PoolStore, pool_drain, pool_ls, pools_root, run_pooled
 from motel.cabins.render import render
 from motel.cabins.util import LEASE_ID_RE, SCHEMA, TASK_RE, parse_duration, parse_size_gb, utcnow
 from motel.errors import NOT_ALLOWED_HINT, NOT_INSTALLED_HINT
@@ -423,12 +424,12 @@ class Cli:
         if delete:
             rules = _rsync_include_rules(files)
             payload = b"".join(r.encode("utf-8", "surrogateescape") + b"\0" for r in rules)
-            argv = ["/usr/bin/rsync", "-a", "--delete", "--delete-excluded", "--from0", "--include-from=-",
+            argv = ["/usr/bin/rsync", "-a", "--checksum", "--delete", "--delete-excluded", "--from0", "--include-from=-",
                     "--exclude=*", "-e", f"/usr/bin/ssh -F {shlex.quote(cfg)}", "./", f"{view['name']}:{REMOTE_DIR}/"]
         else:
             payload = b"".join(f.encode("utf-8", "surrogateescape") + b"\0" for f in files)
-            argv = ["/usr/bin/rsync", "-a", "--from0", "--files-from=-", "-e", f"/usr/bin/ssh -F {shlex.quote(cfg)}",
-                    "./", f"{view['name']}:{REMOTE_DIR}/"]
+            argv = ["/usr/bin/rsync", "-a", "--checksum", "--from0", "--files-from=-",
+                    "-e", f"/usr/bin/ssh -F {shlex.quote(cfg)}", "./", f"{view['name']}:{REMOTE_DIR}/"]
         proc = self._run_transport(argv, input=payload, cwd=self.cwd, env=SAFE_ENV)
         return proc.returncode
 
@@ -508,14 +509,26 @@ class Cli:
             view["name"]
         except (OSError, ValueError, KeyError, TypeError):
             raise NotFound(f"no usable receipt for cabin {cabin}", "motel cabin ls") from None
-        sync_rc = self.sync(cabin, view, delete=bool(getattr(args, "clean_sync", False)))
-        if sync_rc != 0:
-            self.say(f"syncing the worktree failed (rsync exit {sync_rc}). Try: motel cabin ssh {cabin}")
-            result = sync_rc
-        else:
-            result = self.remote_run(cabin, view, args.command)
+        lock = self.hold_cabin(cabin)
+        try:
+            sync_rc = self.sync(cabin, view, delete=bool(getattr(args, "clean_sync", False)))
+            if sync_rc != 0:
+                self.say(f"syncing the worktree failed (rsync exit {sync_rc}). Try: motel cabin ssh {cabin}")
+                result = sync_rc
+            else:
+                result = self.remote_run(cabin, view, args.command)
+        finally:
+            lock.release()
         self.result_line(args, cabin, result, kept=True, offer=view.get("offer"))
         return result
+
+    def hold_cabin(self, cabin: str):
+        """Shared per-lease use lock for direct ``run --cabin`` and ``ssh``, so a pooled run or ``pool drain``
+        cannot take (sync over or check out) the cabin while this session is open. Raises Busy if one holds it."""
+        lock = PoolStore(self.pools_root).try_lock_lease(cabin, shared=True)
+        if lock is None:
+            raise Busy(f"cabin {cabin} is in use by a pooled run or pool drain", "motel cabin pool ls")
+        return lock
 
     def images(self, want_json) -> int:
         """``images``: the baked images this host offers. A desk or sudoers rule from before this verb gets a clear answer."""
@@ -641,7 +654,12 @@ def main(argv=None, **kw) -> int:
             with open(os.path.join(cli.cabin_dir(args.cabin), "receipt.json"), encoding="utf-8") as handle:
                 alias = json.load(handle)["name"]
             tail = ["motel-guest run " + encode_job(command, cwd=REMOTE_DIR)] if command else []
-            return cli._run_transport(["/usr/bin/ssh", "-F", cfg, *(["-T"] if command else []), "--", alias, *tail]).returncode
+            lock = cli.hold_cabin(args.cabin)
+            try:
+                return cli._run_transport(["/usr/bin/ssh", "-F", cfg, *(["-T"] if command else []), "--", alias,
+                                           *tail]).returncode
+            finally:
+                lock.release()
         if args.verb == "images":
             return cli.images(want_json)
         if args.verb == "pool":

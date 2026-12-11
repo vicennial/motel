@@ -247,6 +247,28 @@ class _BadBody(Exception):
     pass
 
 
+class _ClientDisconnected(Exception):
+    """A write to the cabin client failed (BrokenPipe/ConnectionReset on our side of the socket)."""
+
+
+class _UpstreamTruncated(Exception):
+    """The upstream closed before sending the full Content-Length body."""
+
+
+def _watch_lease(
+    store: LeaseStore, lease: Lease, upstream: socket.socket, done: threading.Event, inactive: threading.Event
+) -> None:
+    # Event.wait uses a relative timeout, independent of wall-clock changes.
+    while not done.wait(min(2.0, lease.expires_at - time.time())):
+        if time.time() >= lease.expires_at or not store.is_active(lease.id):
+            inactive.set()
+            try:
+                upstream.shutdown(socket.SHUT_RDWR)  # Interrupt even a silent long poll.
+            except OSError:
+                pass  # Already closed.
+            return
+
+
 class _BrokerHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: _BrokerHTTPServer
@@ -254,6 +276,24 @@ class _BrokerHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Never write raw request lines or headers to stderr.
         return
+
+    def _client_out(self, data: bytes | None = None) -> None:
+        """Write to the client (or flush when data is None); map client socket errors to _ClientDisconnected."""
+        try:
+            if data is not None:
+                self.wfile.write(data)
+            else:
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise _ClientDisconnected() from exc
+
+    def _abort_client_stream(self) -> None:
+        """Drop the client connection without a terminating chunk so the body is visibly incomplete."""
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _send_json(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -437,6 +477,10 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         slot: AccountSlot | None = None
         conn: http.client.HTTPConnection | None = None
         status_code = 502
+        headers_sent = False
+        done = threading.Event()
+        inactive = threading.Event()
+        upstream_resp = None
         try:
             acquired = rt.pool.acquire(provider)
             if acquired[0] is None:
@@ -488,6 +532,10 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             conn.request(method, target, body=body if body else None, headers=fwd_headers)
             if conn.sock is not None:
                 conn.sock.settimeout(rt.config.read_timeout)
+                # getresponse() can detach the socket when the upstream sends Connection: close.
+                threading.Thread(
+                    target=_watch_lease, args=(rt.store, lease, conn.sock, done, inactive), daemon=True
+                ).start()
             upstream_resp = conn.getresponse()
             status_code = upstream_resp.status
 
@@ -529,34 +577,48 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             if no_body:
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
-                self.end_headers()
+                headers_sent = True
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    raise _ClientDisconnected() from exc
                 self.close_connection = True
                 upstream_resp.read()
             else:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Connection", "close")
-                self.end_headers()
+                headers_sent = True
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    raise _ClientDisconnected() from exc
                 self.close_connection = True
 
                 scrubber = StreamSecretScrubber(secret_values)
                 read_fn = getattr(upstream_resp, "read1", upstream_resp.read)
                 while True:
                     chunk = read_fn(8192)
+                    if inactive.is_set() or time.time() >= lease.expires_at:
+                        inactive.set()
+                        raise ConnectionAbortedError  # Skip the scrubber tail and final zero chunk.
                     if not chunk:
                         break
                     cleaned = scrubber.feed(chunk)
                     if cleaned:
-                        self.wfile.write(f"{len(cleaned):x}\r\n".encode("ascii"))
-                        self.wfile.write(cleaned)
-                        self.wfile.write(b"\r\n")
-                        self.wfile.flush()
+                        self._client_out(f"{len(cleaned):x}\r\n".encode("ascii"))
+                        self._client_out(cleaned)
+                        self._client_out(b"\r\n")
+                        self._client_out()
+                # read1 returns b"" (no exception) when a Content-Length body is cut short.
+                if upstream_resp.length:
+                    raise _UpstreamTruncated()
                 tail = scrubber.flush()
                 if tail:
-                    self.wfile.write(f"{len(tail):x}\r\n".encode("ascii"))
-                    self.wfile.write(tail)
-                    self.wfile.write(b"\r\n")
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                    self._client_out(f"{len(tail):x}\r\n".encode("ascii"))
+                    self._client_out(tail)
+                    self._client_out(b"\r\n")
+                self._client_out(b"0\r\n\r\n")
+                self._client_out()
 
             rt.write_audit(
                 {
@@ -570,7 +632,7 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                     "latency_ms": int((time.monotonic() - started) * 1000),
                 }
             )
-        except (BrokenPipeError, ConnectionResetError):
+        except _ClientDisconnected:
             rt.write_audit(
                 {
                     "ts": round(time.time(), 3),
@@ -585,7 +647,13 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                 }
             )
         except Exception as exc:
-            log.warning("Upstream error cabin=%s provider=%s err=%s", lease.cabin_id, provider, type(exc).__name__)
+            if inactive.is_set():
+                error = "lease_revoked_midstream"
+                self.close_connection = True
+            else:
+                error = "upstream_truncated" if isinstance(exc, _UpstreamTruncated) else type(exc).__name__
+                status_code = 502
+                log.warning("Upstream error cabin=%s provider=%s err=%s", lease.cabin_id, provider, error)
             rt.write_audit(
                 {
                     "ts": round(time.time(), 3),
@@ -594,16 +662,29 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                     "provider": provider,
                     "account": slot.name if slot else None,
                     "path": raw_path,
-                    "status": 502,
+                    "status": status_code,
                     "latency_ms": int((time.monotonic() - started) * 1000),
-                    "error": type(exc).__name__,
+                    "error": error,
                 }
             )
-            try:
-                self._send_json(502, {"error": "upstream_unavailable"})
-            except OSError:
-                pass
+            if error == "lease_revoked_midstream":
+                self._abort_client_stream()
+            elif headers_sent:
+                # A status line is already on the wire: never inject a second response into the body,
+                # and never send the terminating chunk; drop the connection so the client sees truncation.
+                self._abort_client_stream()
+            else:
+                try:
+                    self._send_json(502, {"error": "upstream_unavailable"})
+                except OSError:
+                    pass
         finally:
+            done.set()
+            if upstream_resp is not None:
+                try:
+                    upstream_resp.close()
+                except OSError:
+                    pass
             if conn is not None:
                 try:
                     conn.close()

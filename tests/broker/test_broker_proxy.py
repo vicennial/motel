@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from motel.broker.proxy import BrokerConfig, BrokerServer, is_clean_path, match_provider
+from motel.broker.store import LeaseStore
 
 
 class _MockUpstreamHandler(BaseHTTPRequestHandler):
@@ -38,12 +39,28 @@ class _MockUpstreamHandler(BaseHTTPRequestHandler):
             self.__class__.slow_gate.wait(timeout=5.0)
 
         # SSE chunked streaming test.
-        if self.headers.get("x-test-stream") == "1":
+        stream = self.headers.get("x-test-stream")
+        if stream in ("1", "slow", "idle"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Set-Cookie", "upstream_sid=should_be_stripped")
             self.end_headers()
+            if stream in ("slow", "idle"):
+                part = b"data: " + b"x" * 128 + b"\n\n"
+                try:
+                    for _ in range(50):
+                        self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                        if stream == "idle":
+                            # Wait for the broker to close the upstream socket.
+                            self.connection.settimeout(5)
+                            self.connection.recv(1)
+                            return
+                        time.sleep(0.2)
+                    self.wfile.write(b"0\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The broker aborted the stream.
+                return
             for part in (b"data: chunk-1\n\n", b"data: chunk-2\n\n"):
                 self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
                 self.wfile.flush()
@@ -81,6 +98,27 @@ class _MockUpstreamHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
+            return
+
+        # Truncated upstream bodies: short Content-Length, or chunked without the 0-chunk.
+        if self.headers.get("x-test-truncate") == "content-length":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b'{"partial"')
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if self.headers.get("x-test-truncate") == "chunked":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            part = b"data: chunk-1\n\n"
+            self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            self.wfile.flush()
+            self.close_connection = True
             return
 
         # Redirect test (must NOT be followed by the broker).
@@ -457,3 +495,89 @@ def test_encoded_upstream_body_is_refused(broker_env):
     audit = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines() if line.strip()]
     assert audit[-1]["error"] == "upstream_encoded_body"
     assert audit[-1]["status"] == 502
+
+
+def test_revoke_terminates_inflight_stream(broker_env):
+    _assert_stream_interrupted(broker_env, stream="slow", ttl=600, revoke=True)
+
+
+def test_expiry_terminates_idle_stream(broker_env):
+    _assert_stream_interrupted(broker_env, stream="idle", ttl=1, revoke=False)
+
+
+def _assert_stream_interrupted(broker_env, *, stream, ttl, revoke):
+    server, _, tmp_path = broker_env
+    issued = server.runtime.store.issue("worker-01", ttl_seconds=ttl)
+    conn = http.client.HTTPConnection("127.0.0.1", server.loopback_port, timeout=5)
+    try:
+        headers = {"Authorization": f"Bearer {issued.token}", "X-Test-Stream": stream}
+        conn.request("POST", "/v1/messages", body=b"{}", headers=headers)
+        with conn.getresponse() as resp:
+            assert resp.status == 200
+            assert resp.read1(8192).startswith(b"data: ")
+            started = time.monotonic()
+            if revoke:
+                assert LeaseStore(server.config.db_path).revoke(cabin_id="worker-01") == 1
+            with pytest.raises(http.client.IncompleteRead):
+                resp.read()
+            assert time.monotonic() - started < 5
+            if not revoke:
+                assert time.time() >= issued.lease.expires_at
+    finally:
+        conn.close()
+
+    assert server.runtime.total_inflight == 0
+    record = json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8"))
+    assert record["error"] == "lease_revoked_midstream"
+
+
+def _raw_post(port: int, target: str, headers: dict[str, str], body: bytes) -> bytes:
+    lines = [f"POST {target} HTTP/1.1", "Host: 127.0.0.1", f"Content-Length: {len(body)}"]
+    lines += [f"{k}: {v}" for k, v in headers.items()]
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(raw)
+        out = b""
+        while True:
+            try:
+                data = sock.recv(65536)
+            except ConnectionResetError:
+                break
+            if not data:
+                break
+            out += data
+    return out
+
+
+@pytest.mark.parametrize("variant", ["content-length", "chunked"])
+def test_upstream_truncation_is_not_reported_as_complete(broker_env, variant):
+    server, _handler, tmp_path = broker_env
+    port = server.loopback_port
+    tok = server.runtime.store.issue("cabin-trunc", ttl_seconds=600).token
+
+    raw = _raw_post(
+        port,
+        "/v1/messages",
+        {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "X-Test-Truncate": variant},
+        b'{"model":"claude-sonnet"}',
+    )
+    assert raw.startswith(b"HTTP/1.1 200")
+    # No complete-looking body and no second response injected into the open stream.
+    assert not raw.endswith(b"0\r\n\r\n")
+    assert b"HTTP/1.1 502" not in raw[len(b"HTTP/1.1 200"):]
+
+    deadline = time.monotonic() + 5
+    rec = None
+    while time.monotonic() < deadline:
+        audit = tmp_path / "audit.jsonl"
+        records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines() if line.strip()] if audit.exists() else []
+        mine = [r for r in records if r.get("cabin_id") == "cabin-trunc"]
+        if mine:
+            rec = mine[-1]
+            break
+        time.sleep(0.05)
+    assert rec is not None
+    assert rec["status"] == 502
+    assert rec.get("error") not in (None, "client_disconnected")
+    if variant == "content-length":
+        assert rec["error"] == "upstream_truncated"

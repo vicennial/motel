@@ -313,34 +313,40 @@ def test_cold_miss_then_warm_hit_reuses_cabin_without_checkout_and_sets_modes(tm
     assert b"/a.py\0" in rsync_kw["input"] and b"/src/\0" in rsync_kw["input"] and b"/src/b.py\0" in rsync_kw["input"]
 
 
-def test_real_rsync_delete_removes_stale_files_and_keeps_ignored_out(tmp_path):
-    """Exercise the exact rsync --delete argv produced by Cli.sync(delete=True) against real /usr/bin/rsync."""
+@pytest.mark.parametrize("delete", [True, False], ids=["clean", "files-from"])
+def test_real_rsync_updates_same_size_and_mtime_files(tmp_path, monkeypatch, delete):
     src = tmp_path / "src"
     dst = tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
-    (src / "keep.py").write_text("new-content-123")
+    subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+    (src / ".gitignore").write_text("secret.env\n")
+    (src / "keep.py").write_text("new")
     (src / "sub").mkdir()
     (src / "sub" / "mod.py").write_text("mod")
     (src / "secret.env").write_text("PRIVATE=1")
     (dst / "keep.py").write_text("old")
+    for root in (src, dst):
+        os.utime(root / "keep.py", (1700000000, 1700000000))
     (dst / "stale_from_prev_job.txt").write_text("stale")
     (dst / "old_dir").mkdir()
     (dst / "old_dir" / "leftover.o").write_text("obj")
 
-    rules = cli._rsync_include_rules(["keep.py", "sub/mod.py"])
-    payload = b"".join(r.encode("utf-8") + b"\0" for r in rules)
-    proc = subprocess.run(
-        ["/usr/bin/rsync", "-a", "--delete", "--delete-excluded", "--from0", "--include-from=-", "--exclude=*",
-         "./", str(dst) + "/"],
-        input=payload,
-        cwd=src,
-        capture_output=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr.decode()
-    assert sorted(str(p.relative_to(dst)) for p in dst.rglob("*")) == ["keep.py", "sub", "sub/mod.py"]
-    assert (dst / "keep.py").read_text() == "new-content-123"
+    def local_runner(argv, **kwargs):
+        if argv[0] == "/usr/bin/rsync":
+            argv = [*argv[:-1], str(dst) + "/"]
+        return subprocess.run(argv, **kwargs)
+
+    client = cli.Cli(cwd=str(src), runner=local_runner)
+    monkeypatch.setattr(client, "ssh_cfg", lambda cabin: os.devnull)
+    assert client.sync("ci", {"name": "motel-ci"}, delete=delete) == 0
+    assert (dst / "keep.py").read_text() == "new"
+    assert (dst / "sub" / "mod.py").read_text() == "mod"
+    assert not (dst / "secret.env").exists()
+    expected = [".gitignore", "keep.py", "sub", "sub/mod.py"]
+    if not delete:
+        expected.extend(["stale_from_prev_job.txt", "old_dir", "old_dir/leftover.o"])
+    assert sorted(str(p.relative_to(dst)) for p in dst.rglob("*")) == sorted(expected)
 
 
 def test_warm_hit_preserves_nonzero_command_exit_code_and_releases_lock(tmp_path):
@@ -610,6 +616,65 @@ def test_pool_drain_checks_out_idle_cabins_and_skips_busy_with_note(tmp_path):
     assert f"drained ci {ci_ids[0]}" in out2 and f"drained other {other_id}" in out2
     assert pool_store(tmp_path).load_entries("ci") == []
     assert pool_store(tmp_path).load_entries("other") == []
+
+
+@pytest.mark.parametrize("direct", [
+    ["run", "--cabin", "{lease}", "--", "make", "test"],
+    ["ssh", "{lease}", "--", "make", "test"],
+])
+def test_direct_session_blocks_pool_drain_and_pooled_reuse(tmp_path, direct):
+    runner = PoolRunner()
+    assert run_cli(tmp_path, ["run", "--pool", "ci", "--", "true"], runner)[0] == 0
+    lease = pool_store(tmp_path).load_entries("ci")[0]["lease_id"]
+    key = tmp_path / "motel" / "cabins" / lease / "id_ed25519"
+    seen = {}
+
+    def during_direct(argv, kw):
+        if seen:  # the nested pooled run's own ssh
+            return 0
+        seen["locked"] = pool_store(tmp_path).is_cabin_locked("ci", lease)
+        seen["drain"] = run_cli(tmp_path, ["pool", "drain", "ci", "--json"], runner)
+        seen["pooled"] = run_cli(tmp_path, ["run", "--pool", "ci", "--json", "--", "true"], runner)
+        return 0
+
+    runner.on_ssh = during_direct
+    argv = [a.format(lease=lease) for a in direct]
+    assert run_cli(tmp_path, argv, runner)[0] == 0
+
+    assert seen["locked"] is True
+    rc, out, err, _ = seen["drain"]
+    assert rc == 0, err
+    doc = json.loads(out)
+    assert doc["drained"] == [] and [s["lease_id"] for s in doc["skipped"]] == [lease]
+    assert "checkout" not in runner.desk_verbs()
+    assert runner.cabins[lease]["state"] == "active" and key.exists()
+    prc, pout, _perr, _ = seen["pooled"]
+    pdoc = json.loads(pout.strip().splitlines()[-1])
+    assert prc == 0 and pdoc["cabin"] != lease and pdoc["pool_hit"] is False
+
+    runner.on_ssh = None
+    rc2, out2, _, _ = run_cli(tmp_path, ["pool", "drain", "ci", "--json"], runner)
+    assert rc2 == 0
+    assert lease in [d["lease_id"] for d in json.loads(out2)["drained"]]
+    assert runner.cabins[lease]["state"] == "released" and not key.exists()
+
+
+def test_direct_run_reports_busy_while_pool_holds_cabin(tmp_path):
+    runner = PoolRunner()
+    assert run_cli(tmp_path, ["run", "--pool", "ci", "--", "true"], runner)[0] == 0
+    lease = pool_store(tmp_path).load_entries("ci")[0]["lease_id"]
+    held = pool_store(tmp_path).try_lock_cabin("ci", lease)
+    assert held is not None
+    try:
+        before = len(runner.calls)
+        rc, _out, err, _ = run_cli(tmp_path, ["run", "--cabin", lease, "--", "true"], runner)
+        assert rc == 4 and "in use" in err
+        rc, _out, err, _ = run_cli(tmp_path, ["ssh", lease], runner)
+        assert rc == 4 and "in use" in err
+        assert not [a for a, _ in runner.calls[before:] if a[0] in ("/usr/bin/rsync", "/usr/bin/ssh")]
+    finally:
+        held.release()
+    assert run_cli(tmp_path, ["run", "--cabin", lease, "--", "true"], runner)[0] == 0
 
 
 def test_pool_drain_reports_cleanup_pending_as_exit_9(tmp_path):

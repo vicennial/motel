@@ -135,13 +135,17 @@ class LocalProvider:
         img = self._img_path(vol_id)
         meta = {"id": vol_id, "name": name, "size_gb": int(size_gb), "labels": dict(labels), "server_id": server_id,
                 "created": datetime.now(UTC).replace(microsecond=0).isoformat(), "protected": False, "loop": None}
-        self._save(meta)  # record first, so a crash leaves something deletable
         try:
             fd = os.open(img, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-            os.truncate(img, int(size_gb) * GIB)
+        except OSError as exc:
+            raise ProviderError(f"could not create volume {vol_id}: {exc}") from exc
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                # Publish ownership only after exclusive creation, so housekeeping can recover sizing or format failures.
+                self._save(meta)
+                handle.truncate(meta["size_gb"] * GIB)
             self.run([_tool("mkfs.ext4"), "-F", "-q", "-m", "0", img], 600)
-        except (OSError, MotelError) as exc:  # the record exists: let housekeeping find and retire it
+        except (OSError, MotelError) as exc:
             raise ProviderError(f"volume {vol_id} was created but could not be formatted: {getattr(exc, 'message', exc)}",
                                 indeterminate=True, volume_id=vol_id) from exc
         return self._volume(meta)

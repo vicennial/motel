@@ -260,3 +260,38 @@ def test_allow_users_is_validated():
     for bad in (["ALICE"], "alice", [1], ["a b"]):
         with pytest.raises(Exception, match="allow_users"):
             tconfig.Limits.from_table({"enabled": True, "own_login": {"allow_users": bad}})
+
+
+def _crash_after_the_terminal_attempt_write(rig, monkeypatch):
+    """The supervisor dies right after the attempt is written terminal and before the tour settles it."""
+    original, crashed = rig.store.save_attempt, []
+
+    def save_attempt(tid, rec):
+        original(tid, rec)
+        if rec["status"] in ("done", "failed") and not crashed:
+            crashed.append(rec["id"])
+            raise SystemExit("the supervisor died")
+    monkeypatch.setattr(rig.store, "save_attempt", save_attempt)
+    return crashed
+
+
+@pytest.mark.parametrize("exit_status, final", [(0, "done"), (1, "failed")])
+def test_a_terminal_attempt_left_unsettled_is_settled_not_run_again(rig, monkeypatch, exit_status, final):
+    if exit_status:
+        rig.transport.guest = lambda card, files: ({}, 1)          # the command started, then failed: no retry
+    crashed = _crash_after_the_terminal_attempt_write(rig, monkeypatch)
+    tid = rig.start()
+    with pytest.raises(SystemExit):
+        rig.supervise(tid)
+    assert crashed and rig.store.load(tid)["guests"]["fix-auth"]["status"] not in ("done", "failed")
+    rig.supervise(tid)
+    rig.supervise(tid)
+    doc, attempts = rig.store.load(tid), rig.attempts(tid)
+    assert len(rig.transport.leases_run) == 1
+    assert len(attempts) == 1 and len({a["lease_id"] for a in attempts}) == 1
+    assert doc["settled"] == [attempts[0]["id"]]
+    g = doc["guests"]["fix-auth"]
+    assert g["status"] == final and doc["status"] == final
+    assert g["result"]["attempt"] == attempts[0]["id"]
+    assert float(doc["budget"]["reserved_eur"]) == 0
+    assert doc["budget"]["spent_eur"] == attempts[0]["cost_eur"] and float(attempts[0]["cost_eur"]) > 0

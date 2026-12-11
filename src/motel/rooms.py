@@ -21,7 +21,7 @@ from motel import billing
 from motel.config import Config, Paths, Receipt
 from motel.errors import Busy, Guard, InventoryIncomplete, MotelError, NotFound, ProviderError, Refused, SystemFault
 from motel.fsutil import safe_rmtree
-from motel.guard import check_owned
+from motel.guard import check_never_touch, check_owned
 from motel.state import SCHEMA, Store, atomic_write, safe_write_in_dir
 from motel.sysops import GIB, SysOps, format_blank_device, fs_label_for, grow_target_bytes, verify_device, volume_bytes
 from motel.units import ROOM_ALPHABET, check_room, check_task, fmt_td, hours, iso, label_stamp, parse_iso, round_up10
@@ -32,6 +32,19 @@ COUNTED_FLOOR_STATES = ("intent", "created", "active", "retiring")
 INTENT_TIMEOUT = timedelta(hours=1)
 REFUSAL_ESCALATION = timedelta(hours=24)  # a refusal this old is an error, not a note
 FILL_FACTOR = 0.9
+
+
+def _present(path: str) -> bool:
+    """Whether ``path`` exists (a symlink counts). Only "no such file" means absent; any other lookup failure (EIO,
+    EACCES, ...) is raised as a system fault, so the lifecycle never records a checkout or purge on a guess."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SystemFault(f"cannot look up {path}: {exc.strerror or exc}; the room was left as it is",
+                          "motel doctor") from exc
+    return True
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,7 @@ class Rooms:
 
     def _require_mounted(self, floor: dict, expected_dev: str | None = None) -> None:
         """The floor's mount point must be a mount of the floor's own, verified device (never anything else)."""
+        check_never_touch(floor["volume_id"], self.never)
         mp = self.mountpoint(floor)
         if not self.sys.is_mounted(mp):
             raise Guard(f"{mp} is not mounted; refusing to touch the underlying directory", "motel doctor")
@@ -275,8 +289,12 @@ class Rooms:
             except MotelError:
                 actual = old
             floor["size_gb"] = max(old, actual)
+            if actual > old:
+                # Housekeeping cannot detect this increase once the recorded size matches.
+                floor["fs_grow_pending"] = True
+            else:
+                floor.pop("fs_grow_from", None)
             floor.pop("resize_pending", None)
-            floor.pop("fs_grow_from", None)
             self.store.save_floor(floor)
             raise
         floor.pop("resize_pending", None)
@@ -330,6 +348,7 @@ class Rooms:
     def ensure_mounted(self, floor: dict) -> str:
         """Attach (if needed), verify, format-label and mount the floor; returns its mount point."""
         vid = floor["volume_id"]
+        check_never_touch(vid, self.never)
         mp = self.mountpoint(floor)
         if floor["state"] == "active" and self.sys.is_mounted(mp):
             try:  # the device path of a detached volume may be unknown (Vultr, Azure): then it is not mounted either
@@ -565,11 +584,13 @@ class Rooms:
                     raise Refused(f"room {room_id} reached its {fmt_td(self.cfg.max_lifetime)} lifetime limit",
                                   f"motel checkin 200G --task {room['task']}")
                 wanted = cap
+            floor = self._floor_of(room)
+            check_never_touch(floor["volume_id"], self.never)
             room.update(expires=iso(wanted), state=ACTIVE, warned=False)
             self.store.save_room(room)
             self.store.ledger("room-extended", room=room_id, expires=room["expires"], uid=caller.uid)
             try:
-                self._write_marker(room, self._floor_of(room))
+                self._write_marker(room, floor)
             except OSError:
                 pass  # the record is authoritative; the marker is a convenience
             return self.describe(room)
@@ -590,9 +611,9 @@ class Rooms:
         mp = self.ensure_mounted(floor)
         self._require_mounted(floor)
         src, dst = self.room_path(floor, room["id"]), self.trash_path(floor, room["id"])
-        if os.path.lexists(src):
+        if _present(src):
             self._refuse_if_busy(room, src, mp)
-            if os.path.lexists(dst):
+            if _present(dst):
                 raise Guard(f"{dst} already exists", "motel doctor")
             os.rename(src, dst)
         room.update(state=LOST, trashed_at=iso(self.now()), trash_reason=reason)
@@ -606,12 +627,16 @@ class Rooms:
         mp = self.ensure_mounted(floor)
         self._require_mounted(floor)
         path = self.trash_path(floor, room["id"])
-        if os.path.lexists(path):
+        if _present(path):
             if os.path.islink(path) or not os.path.isdir(path):
                 raise Guard(f"{path} is not a plain directory", "motel doctor")
             self._refuse_if_busy(room, path, mp)
             # descriptor-based, iterative, confined to the floor's filesystem (see motel.fsutil)
             safe_rmtree(path, expect_dev=os.stat(mp).st_dev)
+        elif _present(self.room_path(floor, room["id"])):
+            # the data never reached lost & found: recording a purge would orphan it and later retire its floor
+            raise Guard(f"room {room['id']} is in lost & found but its data is still at {self.room_path(floor, room['id'])}",
+                        "motel doctor")
         room.update(state=PURGED, purged_at=iso(self.now()))
         self.store.save_room(room)
         self.store.ledger("room-purged", room=room["id"])
@@ -647,7 +672,7 @@ class Rooms:
             self.ensure_mounted(floor)
             self._require_mounted(floor)
             src, dst = self.trash_path(floor, room_id), self.room_path(floor, room_id)
-            if not os.path.isdir(src) or os.path.lexists(dst):
+            if not (_present(src) and os.path.isdir(src)) or _present(dst):
                 raise Refused(f"room {room_id} cannot be restored: its data is gone", "motel ls --mine")
             # Record first, data second: a crash in between leaves an active record whose data is still in
             # lost & found, which housekeeping moves back (_heal_room). The data is never lost.
@@ -769,7 +794,7 @@ class Rooms:
             return
         self._require_mounted(floor)  # a foreign mount on the floor's path is never touched
         src, trash = self.room_path(floor, room["id"]), self.trash_path(floor, room["id"])
-        if not os.path.lexists(src) and os.path.isdir(trash) and not os.path.islink(trash):
+        if not _present(src) and _present(trash) and os.path.isdir(trash) and not os.path.islink(trash):
             report["actions"].append(f"room {room['id']}: data was left in lost & found by an interrupted restore, moved back")
             if apply:
                 os.rename(trash, src)
@@ -797,9 +822,9 @@ class Rooms:
                 room["warned"] = True
                 self.store.save_room(room)
         elif state == LOST and now >= parse_iso(room["trashed_at"]) + self.cfg.lost_and_found:
-            report["actions"].append(f"room {room['id']} purged from lost & found")
             if apply:
                 self._purge(room)
+            report["actions"].append(f"room {room['id']} purged from lost & found")
 
     def _hold_until_window(self, floor: dict, vol) -> dict | None:
         """An empty SHARED floor that has waited ``retire_after`` is kept until its release window, when the provider
@@ -830,6 +855,7 @@ class Rooms:
         if floor["state"] not in ("created", "active", "retiring"):
             return
         vid = floor["volume_id"]
+        check_never_touch(vid, self.never)
         users = self._rooms_on(floor["id"], rooms)
         try:
             vol = self.provider.get_volume(vid)

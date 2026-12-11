@@ -12,7 +12,7 @@ import os
 from decimal import Decimal
 
 from motel.cabins.errors import Fail
-from motel.tours.pipeline import KEY_FILE, MAX_RETRIES, AttemptRunner, Ctx
+from motel.tours.pipeline import KEY_FILE, MAX_RETRIES, AttemptRunner, Ctx, settle_attempt
 from motel.tours.state import TERMINAL, worst_cleanup
 from motel.tours.transport import Target
 
@@ -97,9 +97,26 @@ def requeue_failed_before_start(runner: AttemptRunner, tour_id: str) -> list:
     return queued
 
 
+def settle_terminal(runner: AttemptRunner, tour_id: str) -> list:
+    """Settle terminal attempts the tour has not settled yet: a supervisor that died between writing the attempt and
+    settling it left its reservation outstanding and its guest unfinished. The settlement is replayed from what the
+    attempt recorded (status, cost, result, retry decision); the guest's command is never run again. Returns ids."""
+    store = runner.env.store
+    settled = set(store.load(tour_id).get("settled", []))
+    out = []
+    for rec in store.attempts(tour_id):
+        if rec["status"] not in TERMINAL or rec["id"] in settled or "settle" not in rec:
+            continue
+        settle_attempt(store, tour_id, rec)
+        store.event(tour_id, "attempt_done", guest=rec["guest"], attempt=rec["id"], status=rec["status"], cleanup=rec["cleanup"])
+        out.append(rec["id"])
+    return out
+
+
 def recover_tour(runner: AttemptRunner, tour_id: str, *, reason: str = "the supervisor stopped") -> list:
     """Recover every non-terminal attempt of a tour. Returns (attempt, status) pairs."""
     store = runner.env.store
+    settle_terminal(runner, tour_id)
     done = []
     for rec in store.attempts(tour_id):
         if rec["status"] in TERMINAL:

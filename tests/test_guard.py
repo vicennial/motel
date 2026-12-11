@@ -1,11 +1,14 @@
 """The allowlist guard, never-touch, forged labels, orphans and lost create responses."""
 
+import json
 import unittest
+from pathlib import Path
 
 from helpers import BASE_TOML, SERVER, Fixture, toml_with
 from motel.errors import Guard, InventoryIncomplete, ProviderError
 from motel.guard import check_owned
 from motel.providers.base import Volume
+from motel.rooms import Caller
 
 GOOD_LABELS = {"managed-by": "motel", "role": "floor", "host": SERVER, "floor": "f-0001"}
 
@@ -31,6 +34,10 @@ class GuardUnitTest(unittest.TestCase):
         check()
         check(action="detach")
         check(vol(server_id=None))  # detached before delete
+
+    def test_never_touch_matches_volume_ids_case_insensitively(self):
+        with self.assertRaisesRegex(Guard, "never-touch"):
+            check(vol(id="AbC"), record(volume_id="AbC"), never=("abc",))
 
     def test_every_missing_condition_refuses(self):
         cases = {
@@ -97,6 +104,68 @@ class GuardIntegrationTest(unittest.TestCase):
         fx = Fixture(BASE_TOML.replace('allow_users = ["alice", "@agents"]', 'allow_users = ["alice"]\nnever_touch = [777]'), never_touch=["555"])
         self.addCleanup(fx.close)
         self.assertEqual(fx.rooms.never, {"555", "777"})
+
+    def protect_floor(self, floor):
+        config = BASE_TOML.replace("[host]", f'[host]\nnever_touch = ["{floor["volume_id"]}"]')
+        Path(self.fx.paths.config_file).write_text(config)
+
+    def reap_protected(self, room):
+        code, out, _ = self.fx.desk("reap", "--apply", "--json", caller=Caller(0, 0, "root"))
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertTrue(any(room["id"] in r and "never-touch" in r for r in report["refused"]), report)
+        self.assertFalse(any(room["id"] in action for action in report["actions"]), report)
+
+    def test_new_protection_blocks_checkout_and_expiry_on_a_mounted_floor(self):
+        room = self.fx.checkin()
+        sentinel = Path(room["path"]) / "sentinel"
+        sentinel.write_text("keep")
+        self.protect_floor(self.fx.ctx.store.floor(room["floor"]))
+        code, out, _ = self.fx.desk("checkout", room["id"], "--now", "--json")
+        self.assertEqual(code, 6, out)
+        self.assertIn("never-touch", out)
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertEqual(self.fx.ctx.store.room(room["id"])["state"], "active")
+        self.fx.later(hours=25)
+        self.reap_protected(room)
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertEqual(self.fx.ctx.store.room(room["id"])["state"], "active")
+
+    def test_new_protection_spares_lost_and_found_while_other_floors_progress(self):
+        room = self.fx.checkin()
+        other = self.fx.checkin(suite=True)
+        floor = self.fx.ctx.store.floor(room["floor"])
+        (Path(room["path"]) / "sentinel").write_text("keep")
+        for r in (room, other):
+            self.fx.rooms.checkout(self.fx.caller, r["id"], False)
+        self.protect_floor(floor)
+        code, out, _ = self.fx.desk("checkout", room["id"], "--now", "--json")
+        self.assertEqual(code, 6, out)
+        self.fx.later(hours=25)
+        self.reap_protected(room)
+        trash = Path(self.fx.rooms.trash_path(floor, room["id"]))
+        self.assertEqual((trash / "sentinel").read_text(), "keep")
+        self.assertEqual(self.fx.ctx.store.room(room["id"])["state"], "lost-and-found")
+        self.assertEqual(self.fx.ctx.store.room(other["id"])["state"], "purged")
+
+    def test_new_protection_blocks_marker_updates_restore_healing_and_growth(self):
+        room = self.fx.checkin()
+        floor = self.fx.ctx.store.floor(room["floor"])
+        floor["fs_grow_pending"] = True
+        self.fx.ctx.store.save_floor(floor)
+        self.protect_floor(floor)
+        path = Path(room["path"])
+        marker = path / ".motel-room.json"
+        before = marker.read_bytes()
+        code, out, _ = self.fx.desk("extend", room["id"], "--for", "1h", "--json")
+        self.assertEqual(code, 6, out)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(self.fx.ctx.store.room(room["id"])["expires"], room["expires"])
+        trash = path.rename(self.fx.rooms.trash_path(floor, room["id"]))
+        self.reap_protected(room)
+        self.assertTrue(trash.is_dir())
+        self.assertTrue(self.fx.ctx.store.floor(room["floor"])["fs_grow_pending"])
+        self.assertFalse(any(call[0] == "grow_fs" for call in self.fx.sysops.calls))
 
     def test_unlabelled_protected_and_foreign_volumes_are_untouched(self):
         self.sneaky(3, labels={}, name="motel-nolabels")

@@ -146,6 +146,60 @@ def owner_label(owner: dict) -> str:
     return owner["name"] if OWNER_RE.fullmatch(owner["name"]) else f"uid-{owner['uid']}"
 
 
+def settle_attempt(store, tid: str, rec: dict) -> tuple[bool, bool]:
+    """Settle one terminal attempt from what its record carries: release the reservation, charge the cost, and
+    either re-queue the guest or give it the attempt's status and result. Returns ``(requeued, will_retry)`` and
+    records the matching events. Idempotent: an attempt already in the tour's ``settled`` list changes nothing (a
+    restarted supervisor, `tour reap` racing a late worker)."""
+    aid, gid, status = rec["id"], rec["guest"], rec["status"]
+    info = rec.get("settle") or {}
+    reserved = Decimal(info.get("reserved_eur", rec.get("reserved_eur")) or 0)
+    cost = Decimal(rec.get("cost_eur") or 0)
+    stopped, started = bool(info.get("stopped")), bool(info.get("started", rec.get("command_started_at")))
+    cancelled = bool(info.get("cancelled"))
+    out = {"settled": False, "requeued": False, "will_retry": False}
+
+    def settle(doc):
+        # The flag is set under the same lock as the money moves.
+        done = doc.setdefault("settled", [])
+        if aid in done:
+            return
+        done.append(aid)
+        out["settled"] = True
+        b = doc["budget"]
+        b["reserved_eur"] = str(max(Decimal(0), Decimal(b["reserved_eur"]) - reserved))
+        b["spent_eur"] = str(Decimal(b["spent_eur"]) + cost)
+        g = doc["guests"][gid]
+        # The retry is decided here, in the same write that settles the attempt: a guest that will be run
+        # again never shows a terminal status, so `wait` cannot report it as finished.
+        # A stop (SIGTERM) before the command started is not the attempt's fault: the guest goes back to the queue
+        # for the restarted supervisor, and neither this nor the restart counts against the guest's one retry.
+        requeued = stopped and not started and not cancelled and not store.cancel_requested(tid)
+        will_retry = (bool(rec.get("retry")) and status == "failed" and not cancelled and not started
+                      and not store.cancel_requested(tid) and g.get("retries_used", 0) < MAX_RETRIES)
+        out["requeued"], out["will_retry"] = requeued, will_retry
+        if requeued:
+            g["status"] = "queued"
+        elif will_retry:
+            g["retries_used"] = g.get("retries_used", 0) + 1
+            g["status"] = "queued"
+        else:
+            g["status"] = status
+            if rec.get("reason"):
+                g["reason"] = rec["reason"]
+            if info.get("summary") is not None:
+                g["result"] = info["summary"]
+        attempts = [store.load_attempt(tid, a) if a != aid else rec for a in g["attempts"]]
+        g["cleanup"] = worst_cleanup(a["cleanup"] for a in attempts)
+    store.update(tid, settle)
+    if out["settled"]:
+        if out["requeued"]:
+            store.event(tid, "requeued_on_stop", guest=gid, after=aid)
+        elif out["will_retry"]:
+            store.event(tid, "retry", guest=gid, after=aid)
+    return out["requeued"], out["will_retry"]
+
+
 class AttemptRunner:
     def __init__(self, env: Env):
         self.env = env
@@ -758,44 +812,12 @@ class AttemptRunner:
         rec.update(status=status, cleanup=clean, cost_eur=str(cost), usage=usage, error=ctx.error, reason=ctx.reason, pre_start=ctx.pre_start,
                    retry=ctx.retry, finished_at=iso(env.clock()))
         self._write_result(ctx, status, clean, cost, usage)
+        # Everything the settlement needs travels with the terminal attempt, so a supervisor that dies between this
+        # write and the settlement can be replayed by recovery (``settle_attempt``) without running the guest again.
+        rec["settle"] = {"reserved_eur": str(ctx.reserved), "stopped": ctx.stopped, "started": ctx.started,
+                         "cancelled": ctx.cancelled, "summary": ctx.saved_summary}
         store.save_attempt(tid, rec)
-
-        def settle(doc):
-            # Idempotent: a second teardown of the same attempt (a restarted supervisor, `tour reap` racing a
-            # late worker) changes nothing. The flag is set under the same lock as the money moves.
-            done = doc.setdefault("settled", [])
-            if aid in done:
-                return
-            done.append(aid)
-            b = doc["budget"]
-            b["reserved_eur"] = str(max(Decimal(0), Decimal(b["reserved_eur"]) - ctx.reserved))
-            b["spent_eur"] = str(Decimal(b["spent_eur"]) + cost)
-            g = doc["guests"][ctx.guest["id"]]
-            # The retry is decided here, in the same write that settles the attempt: a guest that will be run
-            # again never shows a terminal status, so `wait` cannot report it as finished.
-            # A stop (SIGTERM) before the command started is not the attempt's fault: the guest goes back to the queue
-            # for the restarted supervisor, and neither this nor the restart counts against the guest's one retry.
-            ctx.requeued = ctx.stopped and not ctx.started and not ctx.cancelled and not store.cancel_requested(tid)
-            ctx.will_retry = (ctx.retry and status == "failed" and not ctx.cancelled and not ctx.started
-                              and not store.cancel_requested(tid) and g.get("retries_used", 0) < MAX_RETRIES)
-            if ctx.requeued:
-                g["status"] = "queued"
-            elif ctx.will_retry:
-                g["retries_used"] = g.get("retries_used", 0) + 1
-                g["status"] = "queued"
-            else:
-                g["status"] = status
-                if ctx.reason:
-                    g["reason"] = ctx.reason
-                if ctx.saved_summary is not None:
-                    g["result"] = ctx.saved_summary
-            attempts = [store.load_attempt(tid, a) if a != aid else rec for a in g["attempts"]]
-            g["cleanup"] = worst_cleanup(a["cleanup"] for a in attempts)
-        store.update(tid, settle)
-        if ctx.requeued:
-            store.event(tid, "requeued_on_stop", guest=ctx.guest["id"], after=aid)
-        elif ctx.will_retry:
-            store.event(tid, "retry", guest=ctx.guest["id"], after=aid)
+        ctx.requeued, ctx.will_retry = settle_attempt(store, tid, rec)
         store.event(tid, "attempt_done", guest=ctx.guest["id"], attempt=aid, status=status, cleanup=clean)
         for path in ctx.saved:
             with contextlib.suppress(OSError):
