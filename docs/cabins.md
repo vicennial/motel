@@ -397,7 +397,8 @@ estimate; the provider invoice is authoritative.
   their own cabin. The cloud-side controls (per-lease firewall limited to one source, egress allowlist,
   expiry labels, and a reaper that deletes from outside) are what remain in force.
 - A cabin can reach the public internet (HTTP/HTTPS) and so can exfiltrate whatever you sync to it.
-  Sync only what you would hand to the cabin's user.
+  Sync only what you would hand to the cabin's user. To run LLM agents on cabins without placing real OAuth tokens
+  or API keys on disk, use `motel broker` ([docs/broker.md](broker.md)).
 - IPv4 only; outbound is HTTP/HTTPS and DNS only. Other protocols are blocked by the cloud firewall.
 - The host key is pinned (generated per lease, installed through cloud-init, recorded locally). The
   cloud-init user-data holds the cabin's own host private key (and, in tailscale mode, a one-use key); it

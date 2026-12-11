@@ -38,6 +38,7 @@ ROOM_VERBS = ("checkin", "ls", "extend", "checkout", "restore")
 HELP_GROUPS = (
     ("cabins (experimental: disposable servers in your own cloud account)", (
         ("cabin", "run a command on a fresh server and delete it: motel cabin --help"),
+        ("broker", "swap-on-access LLM credential broker for cabins: motel broker --help"),
         ("omnigent", "use cabins as an Omnigent sandbox provider: motel omnigent setup"))),
     ("tours (experimental: swarms of bounded agent jobs, one fresh cabin per guest)", (
         ("tour", "start a tour, wait for it, fetch its results: motel tour --help"),)),
@@ -126,6 +127,7 @@ def desk_argv(args) -> list:
 
 ROUTES = {
     "cabin": ("motel.cabins.cli", ("motel.cabins", "motel.cabins.cli"), "cabins are not installed in this version of motel"),
+    "broker": ("motel.broker.cli", ("motel.broker", "motel.broker.cli"), "the credential broker is not installed in this version of motel"),
     "tour": ("motel.tours.cli", ("motel.tours", "motel.tours.cli"), "tours are not installed in this version of motel"),
     "mcp": ("motel.mcp_server", ("motel.mcp_server",), "MCP server not installed in this version of motel"),
     "install": ("motel.installer", ("motel.installer",), "the installer is not part of this version of motel"),

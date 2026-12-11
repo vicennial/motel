@@ -277,6 +277,7 @@ planned). The busy check does not see into overlay or other stacked filesystems 
 [Cabins](https://github.com/vicennial/motel/blob/main/docs/cabins.md) ·
 [Tours](https://github.com/vicennial/motel/blob/main/docs/tours.md) ·
 [Concierge](https://github.com/vicennial/motel/blob/main/docs/concierge.md) ·
+[Broker](https://github.com/vicennial/motel/blob/main/docs/broker.md) ·
 [Omnigent](https://github.com/vicennial/motel/blob/main/docs/omnigent.md) ·
 [JSON output](https://github.com/vicennial/motel/blob/main/docs/cli-json.md) ·
 [For agents](https://github.com/vicennial/motel/blob/main/docs/agents.md) ·

@@ -12,7 +12,8 @@ motel should read `skills/motel/SKILL.md` and `docs/agents.md`.
 | `src/motel/cli.py` | The unprivileged `motel` CLI. Talks to the front desk through a narrow sudo rule. |
 | `src/motel/desk.py`, `rooms.py`, `guard.py`, `state.py`, `sysops.py` | The root-owned front desk: lifecycle, ownership guard, state, system operations. |
 | `src/motel/providers/` | Volume providers (Hetzner, local loop files, in-memory fake). |
-| `src/motel/tours/` | The tours engine: spec, state, pipeline, supervisor, desk verbs, CLI. `tours/guest/` and `tours/bake.py` are the guest side (`docs/tours-guest.md`); `src/motel/concierge/` is the credential proxy (`docs/concierge.md`). |
+| `src/motel/tours/` | The tours engine: spec, state, pipeline, supervisor, desk verbs, CLI. `tours/guest/` and `tours/bake.py` are the guest side (`docs/tours-guest.md`); `src/motel/concierge/` is the tour credential proxy (`docs/concierge.md`). |
+| `src/motel/broker/` | Standalone swap-on-access HTTPS credential broker (`motel broker`, `docs/broker.md`) for pooled OAuth/API-key access across cabins without secrets on disk. |
 | `src/motel/mcp_server.py` | stdio MCP server; a thin bridge that runs the CLI with `--json`. No privilege. Tour tools (`tour_start`, `tour_status`, `tour_wait`, `tour_result`, `tour_fetch`, `tour_cancel`) with `--with-tours`. |
 | `src/omnigent/community/sandbox/motel/` | Optional Omnigent sandbox provider (only Omnigent imports it; no `__init__.py` above it, Omnigent owns those). Tests in `tests/omnigent_provider/`. |
 | `skills/motel/SKILL.md` | The agent skill (installed with `npx skills add vicennial/motel`). |
