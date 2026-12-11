@@ -8,14 +8,17 @@ from cabin_fakes import (
     HOST,
     HOST_IPV4,
     HZ_TOKEN_HASH,
+    FakeHetzner,
     World,
     fake_keygen,
+    make_config,
     pubkey,
     receipt,
 )
 
-from motel.cabins import desk
+from motel.cabins import desk, setup
 from motel.cabins.config import CabinPaths
+from motel.cabins.controller import Controller
 from motel.cabins.desk import Caller
 from motel.cabins.provider import GuardedApi
 from motel.cabins.store import Store
@@ -333,3 +336,117 @@ def _metadata():
             raise OSError("none")
         return data[key]
     return fetch
+
+
+TOKEN_B = "hcloud-token-projectb-qrstuvwxyz"
+
+
+def _two_projects(env):
+    """Project A (the installed token) holds the cabins; project B is a different, empty cabin project."""
+    projects = {TOKEN: env.w.hz, TOKEN_B: FakeHetzner(env.w.clock)}
+    return projects, {"hetzner_factory": lambda t, h: GuardedApi(projects[t], h)}
+
+
+def _setup(env, projects, token):
+    return env.call("setup", "hetzner", "--json", uid=0, name="root", token_reader=lambda _p: token,
+                    fetch=_metadata(), setup_transport=projects.__getitem__)
+
+
+def _installed(env):
+    with open(env.paths.real("/etc/motel/credentials/cabins.token")) as handle, \
+            open(env.paths.receipt_file) as receipt_handle:
+        return handle.read(), receipt_handle.read()
+
+
+def test_setup_refuses_a_token_for_another_project_while_a_cabin_is_live(env):
+    projects, hooks = _two_projects(env)
+    rc, out, _ = checkin(env, "--disk", "100G", **hooks)
+    lease = json.loads(out)["cabin"]["lease_id"]
+    assert rc == 0 and len(projects[TOKEN].servers) == 1 and len(projects[TOKEN].volumes) == 1
+    before = _installed(env)
+    rc, out, _ = _setup(env, projects, TOKEN_B)
+    assert rc == 6 and "nothing changed" in json.loads(out)["error"] and TOKEN_B not in out
+    assert _installed(env) == before
+    rc, out, _ = env.call("checkout", lease, "--json", **hooks)
+    assert rc == 0 and json.loads(out)["cabin"]["state"] == "released"
+    assert not projects[TOKEN].servers and not projects[TOKEN].volumes
+    # With no live cabin left, moving to the other project is allowed.
+    rc, _out, _ = _setup(env, projects, TOKEN_B)
+    assert rc == 0 and _installed(env)[0].strip() == TOKEN_B
+
+
+def test_setup_accepts_a_new_token_that_reaches_the_live_cabins(env):
+    projects, hooks = _two_projects(env)
+    projects["hcloud-token-rotated-abcdefghij"] = projects[TOKEN]       # a rotated token of the same project
+    rc, out, _ = checkin(env, **hooks)
+    lease = json.loads(out)["cabin"]["lease_id"]
+    rc, _out, _ = _setup(env, projects, "hcloud-token-rotated-abcdefghij")
+    assert rc == 0
+    rc, out, _ = env.call("checkout", lease, "--json", **hooks)
+    assert rc == 0 and json.loads(out)["cabin"]["state"] == "released" and not projects[TOKEN].servers
+
+
+def test_checkin_paused_before_its_intent_is_refused_after_the_token_changed(env, monkeypatch):
+    projects, hooks = _two_projects(env)
+    original = Controller._intent
+
+    def rotate_then_intent(self, *args, **kwargs):
+        assert _setup(env, projects, TOKEN_B)[0] == 0      # no lease yet: setup may switch projects
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Controller, "_intent", rotate_then_intent)
+    rc, out, _ = checkin(env, "--disk", "100G", **hooks)
+    assert rc == 3 and "token changed" in json.loads(out)["error"]
+    assert Store(env.paths.state_dir).all() == []
+    for hz in projects.values():
+        assert not hz.servers and not hz.volumes and not hz.writes
+
+
+def test_tailscale_setup_preserves_concurrent_hetzner_rotation(env):
+    projects, hooks = _two_projects(env)
+
+    def transport(_client, _secret):
+        # Tailscale has read A's receipt but has not finished verification yet.
+        assert _setup(env, projects, TOKEN_B)[0] == 0
+        assert checkin(env, "--disk", "100G", **hooks)[0] == 0
+        return env.w.ts
+
+    setup.setup_tailscale(env.paths, make_config("tailscale"), secret_reader=lambda _: "test",
+                          transport_factory=transport, clock=env.w.clock)
+    doc = setup.load_receipt(env.paths)
+    assert doc["hetzner"]["token_sha256"] == sha256_text(TOKEN_B)
+    assert doc["tailscale"]["verified_at"]
+    assert _setup(env, projects, TOKEN)[0] == 6
+
+
+def test_stale_receipt_cannot_authorize_replacing_the_installed_token(env):
+    projects, hooks = _two_projects(env)
+    stale = setup.load_receipt(env.paths)
+    assert _setup(env, projects, TOKEN_B)[0] == 0
+    assert checkin(env, "--disk", "100G", **hooks)[0] == 0
+    setup.save_receipt(env.paths, stale)
+    before = _installed(env)
+    assert _setup(env, projects, TOKEN)[0] == 6
+    assert _installed(env) == before
+
+
+def test_stale_reaper_cannot_release_another_projects_pending_cabin(env):
+    from motel.cabins.errors import ApiError
+
+    projects, hooks = _two_projects(env)
+    stale = desk.build_controller(env.paths, Caller(uid=0, gid=0, name="root"), cleanup_only=True,
+                                  clock=env.w.clock, sleep=env.w.clock.sleep, **hooks)
+    assert _setup(env, projects, TOKEN_B)[0] == 0
+    rc, out, _ = checkin(env, "--disk", "100G", **hooks)
+    assert rc == 0
+    cab = json.loads(out)["cabin"]
+    lease = cab["lease_id"]
+    project = projects[TOKEN_B]
+    project.fail[("DELETE", f"/servers/{cab['server_id']}")] = [ApiError(503, "x")]
+    assert env.call("checkout", lease, "--json", **hooks)[0] == 9
+
+    result = stale.reap(apply=True)
+    assert result["errors"] and stale.store.load(lease)["state"] == "cleanup_pending"
+    assert project.servers and project.volumes
+    assert env.call("reap", "--apply", "--json", uid=0, name="root", **hooks)[0] == 0
+    assert stale.store.load(lease)["state"] == "released"
+    assert not project.servers and not project.volumes

@@ -161,8 +161,10 @@ def _hourly_total(offer) -> decimal.Decimal:
 class Controller:
     def __init__(self, cfg, store, *, receipt=None, hetzner=None, tailnet=None, guest=None, credential_hashes=None,
                  caller_uid=0, clock=utcnow, sleep=time.sleep, keygen=ssh_keygen, template=None, guest_agent=None,
-                 fetch_metadata=None, billing_rule=None, tcp_probe=None):
+                 fetch_metadata=None, billing_rule=None, tcp_probe=None, credential_check=None):
         self.cfg, self.store = cfg, store
+        # Recheck the controller's token at admission and before trusting provider absence during cleanup.
+        self.credential_check = credential_check
         # Cabins are Hetzner servers; ``billing_rule`` lets a test state another granularity.
         self.billing = billing_rule or billing.provider_billing("hetzner").servers
         self.rc = receipt or {}
@@ -387,6 +389,10 @@ class Controller:
     def _intent(self, task, owner, ttl, offer, client_key, tailnet_check, disk_gb):
         now = self.clock()
         with self.store.global_lock():
+            why = self.credential_check() if self.credential_check else None
+            if why:
+                raise PolicyRefused(f"the cabin token changed during checkin ({why}); checkin refused, nothing created",
+                                    "motel cabin checkin")
             # Reserve capacity with the intent, across every caller and session. In-flight, unreadable and
             # cleanup-pending leases consume capacity until cleanup proves release.
             pending = sum(rec.get("state") != "released" for rec in self.store.all())
@@ -1013,6 +1019,11 @@ class Controller:
         self.store.ledger("cleanup_start", lease=rec["lease_id"], reason=reason)
         if self.hz is not None:
             try:
+                # The lease is locked and unreleased. A controller built before its admission may still
+                # point at a different project, where every resource would appear to be gone.
+                why = self.credential_check() if self.credential_check else None
+                if why:
+                    raise GuardRefused(f"cabin token changed ({why}); retry cleanup with the current token")
                 self.hz.isolated_project()
             except GuardRefused as exc:
                 # Wrong project, or the host is visible: no write of any kind.

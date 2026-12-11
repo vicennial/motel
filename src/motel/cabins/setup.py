@@ -183,6 +183,36 @@ def verify_hetzner(token: str, host: dict, store: Store, *, transport_factory=Tr
             "project_volumes": len(found["volumes"])}
 
 
+IN_FLIGHT_STATES = ("intent", "creating_firewall", "creating_volume", "creating_server")
+RECORDED_IDS = (("server", "server_id", "servers"), ("firewall", "firewall_id", "firewalls"),
+                ("volume", "volume_id", "volumes"))
+
+
+def _prove_access_to_leases(token: str, host: dict, store: Store, transport_factory) -> None:
+    """A changed token must reach every resource that an unreleased lease recorded; otherwise checkout and reap would
+    read the old project's servers and volumes as deleted (404) and leave them billing. Called under the global lock."""
+    hint = "motel cabin ls  # check out every cabin first, or install the token of the project that holds them"
+    api = GuardedApi(transport_factory(token), host["server_id"])
+    for rec in store.all():
+        if rec.get("state") == "released":
+            continue
+        lid = rec.get("lease_id") or "?"
+        if rec.get("state") in IN_FLIGHT_STATES or rec.get("state") == "unreadable":
+            raise Guarded(f"cabin {lid} is being created or unreadable; a different cabin token cannot be proven to "
+                          "reach it; nothing changed", hint)
+        cleanup = rec.get("cleanup") or {}
+        wanted = [(item, kind, rec.get(key)) for item, key, kind in RECORDED_IDS]
+        wanted.append(("primary_ip", "primary_ips", (rec.get("primary_ipv4") or {}).get("id")))
+        for item, kind, rid in wanted:
+            if rid is None or cleanup.get(item) in ("done", "not_created"):
+                continue
+            try:
+                api.get(f"/{kind}/{int(rid)}")
+            except (ApiError, GuardRefused, ValueError, TypeError):
+                raise Guarded(f"the new token cannot reach the {item} of cabin {lid}; replacing the token would "
+                              "orphan it; nothing changed", hint) from None
+
+
 def setup_hetzner(paths: CabinPaths, cfg: CabinConfig, *, token_reader=read_secret, fetch=fetch_metadata,
                   transport_factory=Transport, clock=utcnow) -> dict:
     if paths.strict and os.geteuid() != 0:
@@ -195,10 +225,21 @@ def setup_hetzner(paths: CabinPaths, cfg: CabinConfig, *, token_reader=read_secr
                       f"sudo rm {paths.receipt_file}  # only if you really moved this config to another server")
     token = token_reader("Hetzner token of the dedicated CABIN project (hidden): ")
     store = Store(paths.state_dir, clock, host["server_id"])
-    result = verify_hetzner(token, host, store, transport_factory=transport_factory)
-    _write_secret(paths.real(cfg.token_file), token + "\n")
-    receipt.update(host=host, hetzner=result)
-    save_receipt(paths, receipt)
+    # The global lock serializes credential replacement with lease admission (Controller._intent).
+    with store.global_lock():
+        receipt = load_receipt(paths)
+        result = verify_hetzner(token, host, store, transport_factory=transport_factory)
+        # A stale receipt alone cannot establish that this is the installed credential.
+        token_path = paths.real(cfg.token_file)
+        try:
+            installed = read_token_file(token_path, owner_uid=os.geteuid())
+        except Usage:
+            installed = None
+        if token != installed or result["token_sha256"] != (receipt.get("hetzner") or {}).get("token_sha256"):
+            _prove_access_to_leases(token, host, store, transport_factory)
+        _write_secret(token_path, token + "\n")
+        receipt.update(host=host, hetzner=result)
+        save_receipt(paths, receipt)
     return {"schema": SCHEMA, "ok": True, "host_server_id": host["server_id"], "public_ipv4": host["public_ipv4"],
             "public_ipv6": host["public_ipv6"], "location": host["location"],
             "project_servers": result["project_servers"], "receipt": paths.receipt_file}
@@ -222,9 +263,14 @@ def setup_tailscale(paths: CabinPaths, cfg: CabinConfig, *, secret_reader=read_s
                      protected_devices=ts.protected_device_ids)
     devices = verify_policy(api, ts)       # raises with a reason; stores nothing
     raw = json.dumps({"client_id": client_id, "client_secret": secret}, sort_keys=True)
-    _write_secret(paths.real(ts.oauth_file), raw)
-    receipt["tailscale"] = {"verified_at": iso(clock()), "credential_sha256": hashlib.sha256(raw.encode()).hexdigest(),
-                            "tailnet": ts.tailnet, "tag": ts.tag, "devices_visible": len(devices)}
-    save_receipt(paths, receipt)
+    # Merge into the latest receipt: Hetzner setup may have finished during the prompts or policy checks.
+    with Store(paths.state_dir, clock).global_lock():
+        receipt = load_receipt(paths)
+        if not (receipt.get("hetzner") or {}).get("verified_at"):
+            raise Prerequisite("set up the cabin project first", "sudo motel-desk cabin setup hetzner")
+        _write_secret(paths.real(ts.oauth_file), raw)
+        receipt["tailscale"] = {"verified_at": iso(clock()), "credential_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                                "tailnet": ts.tailnet, "tag": ts.tag, "devices_visible": len(devices)}
+        save_receipt(paths, receipt)
     return {"schema": SCHEMA, "ok": True, "tailnet": ts.tailnet, "tag": ts.tag, "devices_visible": len(devices),
             "receipt": paths.receipt_file}

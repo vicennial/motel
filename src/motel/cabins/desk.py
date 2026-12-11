@@ -167,12 +167,27 @@ def build_controller(paths: CabinPaths, caller: Caller, *, clock=utcnow, hetzner
     kwargs = {"receipt": receipt, "hetzner": hetzner, "tailnet": tailnet, "guest": channel,
                   "credential_hashes": hashes, "caller_uid": caller.uid, "clock": clock, "template": template,
                   "guest_agent": agent, "fetch_metadata": fetch, "tcp_probe": probe_tcp}
+    if hetzner is not None:
+        kwargs["credential_check"] = lambda: _credential_changed(paths, token_path, hashes.get("hetzner"))
     if sleep is not None:
         kwargs["sleep"] = sleep
     if keygen is not None:
         kwargs["keygen"] = keygen
     kwargs.update(extra)
     return Controller(cfg, store, **kwargs)
+
+
+def _credential_changed(paths: CabinPaths, token_path: str, expected: str | None) -> str | None:
+    """None while the installed cabin token and its setup receipt still match ``expected``; else a short reason."""
+    try:
+        installed = sha256_text(read_private(token_path, paths))
+    except (OSError, Guarded):
+        return "the installed token cannot be read"
+    if installed != expected:
+        return "a different token is installed"
+    if (setup_mod.load_receipt(paths).get("hetzner") or {}).get("token_sha256") != expected:
+        return "the setup receipt no longer matches"
+    return None
 
 
 def bootstrap_files() -> tuple:
