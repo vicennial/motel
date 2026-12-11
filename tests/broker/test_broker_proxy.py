@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
+import shutil
+import socket
+import ssl
+import subprocess
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -60,6 +66,21 @@ class _MockUpstreamHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+            return
+
+        # Compressed echo of the injected secret: gzip when requested, or always if x-test-force-gzip.
+        if self.headers.get("x-test-gzip-echo") == "1":
+            leaked = hdrs.get("authorization", "")
+            reply = f"error: bad token {leaked.split()[-1] if leaked else ''}".encode()
+            want_gzip = "gzip" in hdrs.get("accept-encoding", "") or self.headers.get("x-test-force-gzip") == "1"
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            if want_gzip:
+                reply = gzip.compress(reply)
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
             return
 
         # Redirect test (must NOT be followed by the broker).
@@ -155,6 +176,47 @@ def _req(port: int, method: str, target: str, headers: dict[str, str] | None = N
         return resp.status, dict(resp.getheaders()), data
     finally:
         conn.close()
+
+
+def test_idle_tls_peer_does_not_block_listener(tmp_path):
+    if not shutil.which("openssl"):
+        pytest.skip("openssl is required to generate a test certificate")
+    cert = tmp_path / "server.crt"
+    key = tmp_path / "server.key"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+            "-keyout", str(key), "-out", str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    cfg = BrokerConfig(
+        db_path=tmp_path / "leases.db",
+        pool_path=tmp_path / "pool.json",
+        audit_path=tmp_path / "audit.jsonl",
+        tls_cert=cert,
+        tls_key=key,
+        https_host="127.0.0.1",
+        https_port=0,
+        https_alt_port=None,
+        loopback_port=None,
+    )
+    ctx = ssl.create_default_context(cafile=str(cert))
+    ctx.check_hostname = False  # Connect by loopback IP to the localhost certificate.
+    server = BrokerServer(cfg)
+    server.start()
+    try:
+        port = server.https_ports[0]
+        with socket.create_connection((cfg.https_host, port), timeout=3):
+            with closing(http.client.HTTPSConnection(cfg.https_host, port, timeout=3, context=ctx)) as conn:
+                started = time.monotonic()
+                conn.request("GET", "/v1/models")
+                with conn.getresponse() as response:
+                    assert response.status == 401
+                    assert time.monotonic() - started < 3
+    finally:
+        server.stop()
 
 
 def test_path_hygiene_and_route_matching():
@@ -360,3 +422,38 @@ def test_security_guards_limits_and_instant_revocation(broker_env):
     assert server.runtime.store.revoke(cabin_id="cabin-conc") == 1
     status, _hdrs, _body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {conc_lease.token}"}, body=b"{}")
     assert status == 401
+
+
+def test_accept_encoding_not_forwarded_and_secret_scrubbed(broker_env):
+    server, handler, _tmp_path = broker_env
+    tok = server.runtime.store.issue("cabin-1", ttl_seconds=600).token
+    status, hdrs, body = _req(
+        server.loopback_port,
+        "POST",
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {tok}", "Accept-Encoding": "gzip, br", "X-Test-Gzip-Echo": "1"},
+        body=b"{}",
+    )
+    assert status == 401
+    assert handler.received[-1]["headers"]["accept-encoding"] == "identity"
+    assert "Content-Encoding" not in hdrs
+    assert b"real-claude-oauth-val" not in body
+    assert b"<REDACTED_SECRET>" in body
+
+
+def test_encoded_upstream_body_is_refused(broker_env):
+    server, _handler, tmp_path = broker_env
+    tok = server.runtime.store.issue("cabin-1", ttl_seconds=600).token
+    status, hdrs, body = _req(
+        server.loopback_port,
+        "POST",
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {tok}", "X-Test-Gzip-Echo": "1", "X-Test-Force-Gzip": "1"},
+        body=b"{}",
+    )
+    assert status == 502
+    assert json.loads(body) == {"error": "upstream_encoded_body"}
+    assert "Content-Encoding" not in hdrs
+    audit = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines() if line.strip()]
+    assert audit[-1]["error"] == "upstream_encoded_body"
+    assert audit[-1]["status"] == 502

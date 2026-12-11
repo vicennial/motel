@@ -21,6 +21,9 @@ class FakeProc(unittest.TestCase):
         self.r1, self.r2 = self.floor / "rooms" / "r1", self.floor / "rooms" / "r2"
         for d in (self.proc, self.r1, self.r2, self.other):
             d.mkdir(parents=True)
+        (self.proc / "self").mkdir()
+        (self.proc / "self" / "mountinfo").write_text(
+            f"31 1 0:{FLOOR_DEV} / {self.floor} rw - ext4 /dev/x rw\n")
         (self.r1 / "f1").write_text("x")
         (self.r2 / "f2").write_text("x")
         self.blind_pids = set()
@@ -111,13 +114,14 @@ class HoldersByDeviceTest(FakeProc):
 
     def test_another_namespace_is_placed_by_walking_below_its_root(self):
         # the process sees the floor at /data; the walk below /proc/PID/root tells which room the file is in
+        floor_id = (FLOOR_DEV, os.stat(self.floor).st_ino)
         r1_id = (FLOOR_DEV, os.stat(self.r1).st_ino)
         walks = []
 
         def resolve(root, target):
             walks.append((root, target))
-            return {"/data/rooms/r1/f1": [(7, 1), (FLOOR_DEV, 11), r1_id, (FLOOR_DEV, 99)],
-                    "/data/elsewhere/f": [(7, 1), (FLOOR_DEV, 11), (FLOOR_DEV, 12)]}.get(target)
+            return {"/data/rooms/r1/f1": [(7, 1), floor_id, r1_id, (FLOOR_DEV, 555)],
+                    "/data/elsewhere/f": [(7, 1), floor_id, (FLOOR_DEV, 555)]}.get(target)
 
         self._ghost_fd(13, "in-r1", "/data/rooms/r1/f1")
         self.assertEqual(self.scan(self.r1, resolve_fn=resolve), ["13 in-r1"])
@@ -126,6 +130,35 @@ class HoldersByDeviceTest(FakeProc):
         os.remove(self.proc / "13" / "fd" / "3")
         os.symlink("/data/elsewhere/f", self.proc / "13" / "fd" / "3")
         self.assertEqual(self.scan(self.r1, resolve_fn=resolve), [])
+
+    def test_namespace_only_bind_without_mount_metadata_blocks_cleanup(self):
+        # The namespace exposes only room/out, hiding both the room and the floor from the walk.
+        self._ghost_fd(14, "writer", "/export/data.bin")
+        key = f"{os.major(FLOOR_DEV):02x}:{os.minor(FLOOR_DEV):02x}"
+        self.process(15, maps=f"7f00-7f01 r--p 0 {key} 555 {self.other}\n", comm="mapper")
+
+        def resolve(root, target):
+            return [(OTHER_DEV, 1), (FLOOR_DEV, 44), (FLOOR_DEV, 555)]
+
+        self.assertEqual(sorted(self.scan(self.r1, resolve_fn=resolve)), ["14 writer", "15 mapper"])
+
+    def test_a_walk_to_a_different_inode_cannot_rule_out_the_room(self):
+        self._ghost_fd(17, "writer", "/data/other")
+        floor_id = (FLOOR_DEV, os.stat(self.floor).st_ino)
+
+        def resolve(root, target):
+            return [(OTHER_DEV, 1), floor_id, (FLOOR_DEV, 556)]
+
+        self.assertEqual(self.scan(self.r1, resolve_fn=resolve), ["17 writer"])
+
+    def test_floor_below_the_mount_point_and_external_bind_share_filesystem_paths(self):
+        ext = self.floor.parent / "ext"
+        self.process(16, fds=[ext / "data.bin"], comm="writer")
+        self.bind_out(16, self.r1, ext, floor_root="/vol/floor", fd3=32)
+        (self.proc / "self" / "mountinfo").write_text(
+            f"31 1 0:{FLOOR_DEV} /vol {self.floor.parent} rw - ext4 /dev/x rw\n")
+        self.assertEqual(self.scan(self.r1), ["16 writer"])
+        self.assertEqual(self.scan(self.r2), [])
 
     def test_floor_level_counts_any_reference_to_the_device(self):
         self.process(7, cwd=self.r1, comm="a")
@@ -170,6 +203,46 @@ class HoldersByDeviceTest(FakeProc):
     def test_without_mountinfo_everything_is_stat_ed(self):
         self.process(22, fds=[self.r1 / "f1"], comm="no-mountinfo")
         self.assertEqual(self.scan(self.r1), ["22 no-mountinfo"])
+
+    def bind_out(self, pid, room, ext, *, floor_root="/", **ids):
+        """mountinfo with the floor (31) and an external bind mount (32) of ``room``/out at ``ext``."""
+        (room / "out").mkdir(exist_ok=True)
+        (room / "out" / "data.bin").write_text("x")
+        if not ext.exists():
+            os.symlink(room / "out", ext)  # the alias resolves to the room's own inode, as a bind mount does
+        self.mounts(pid, **ids)
+        rel = os.path.join(floor_root, os.path.relpath(room, self.floor))
+        with open(self.proc / str(pid) / "mountinfo", "a") as handle:
+            handle.write(f"32 1 0:{FLOOR_DEV} {rel}/out {ext} rw - ext4 /dev/x rw\n")
+
+    def test_a_file_open_through_an_external_bind_mount_holds_its_room(self):
+        ext = self.floor.parent / "ext"
+        self.process(23, fds=[ext / "data.bin"], comm="bound-writer")
+        self.bind_out(23, self.r1, ext, fd3=32)
+        self.assertEqual(self.scan(self.r1), ["23 bound-writer"])
+        self.assertEqual(self.scan(self.r2), [])  # placed exactly: the sibling room stays free
+
+    def test_a_cwd_through_an_external_bind_mount_holds_its_room(self):
+        ext = self.floor.parent / "ext"
+        self.process(24, cwd=ext, comm="bound-shell")
+        self.bind_out(24, self.r1, ext)
+        self.assertEqual(self.scan(self.r1), ["24 bound-shell"])
+        self.assertEqual(self.scan(self.r2), [])
+
+    def test_an_alias_with_no_known_mount_holds_every_room(self):
+        ext = self.floor.parent / "ext"
+        (self.r1 / "out").mkdir()
+        (self.r1 / "out" / "data.bin").write_text("x")
+        os.symlink(self.r1 / "out", ext)
+        self.process(25, fds=[ext / "data.bin"], comm="alias")  # no mountinfo: its place cannot be established
+        self.assertEqual(self.scan(self.r1), ["25 alias"])
+        self.assertEqual(self.scan(self.r2), ["25 alias"])
+
+    def test_a_sibling_rooms_files_do_not_hold_the_room(self):
+        self.process(26, fds=[self.r2 / "f2"], comm="sibling")
+        self.mounts(26, fd3=31)
+        self.assertEqual(self.scan(self.r1), [])
+        self.assertEqual(self.scan(self.r2), ["26 sibling"])
 
     def test_vanished_processes_are_skipped(self):
         (self.proc / "10").mkdir()  # no cwd/fd/maps at all
@@ -232,7 +305,7 @@ class MountTableTest(unittest.TestCase):
             self.assertEqual(device_of_path(table, os.path.realpath(tmp)), f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
             with open(Path(tmp, "f"), "w") as handle:
                 mnt = fdinfo_mnt_id(f"/proc/self/fdinfo/{handle.fileno()}")
-            self.assertEqual({mid: mm for mid, mm, _ in table}[mnt], f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+            self.assertEqual({row[0]: row[1] for row in table}[mnt], f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
         self.assertIsNone(mount_table("/nonexistent-motel"))
         self.assertIsNone(fdinfo_mnt_id("/nonexistent-motel"))
 

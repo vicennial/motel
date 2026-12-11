@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import ssl
 import threading
 import time
@@ -61,6 +62,8 @@ STRIP_REQUEST_HEADERS = frozenset(
         "transfer-encoding",
         "upgrade",
         "content-length",
+        # Compressed bodies would bypass secret scrubbing; http.client then sends identity.
+        "accept-encoding",
         "authorization",
         "x-api-key",
         "x-goog-api-key",
@@ -217,9 +220,23 @@ class _BrokerHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_cls: type[BaseHTTPRequestHandler],
         runtime: BrokerRuntime,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self.runtime = runtime
+        self.tls_context = tls_context
         super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        # Handshake in the worker so an idle peer cannot stall accept() or shutdown().
+        if self.tls_context is not None:
+            try:
+                request.settimeout(self.runtime.config.connect_timeout)
+                request = self.tls_context.wrap_socket(request, server_side=True)
+                request.settimeout(self.runtime.config.read_timeout)
+            except OSError:
+                self.close_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 class _BodyTooLarge(Exception):
@@ -479,6 +496,26 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             resp_hop = {h.strip().lower() for h in resp_conn_hdr.split(",") if h.strip()}
             no_body = method == "HEAD" or status_code in (204, 304) or (100 <= status_code < 200)
 
+            # Defense in depth: never relay an encoded body the scrubber cannot inspect.
+            content_encoding = (upstream_resp.getheader("content-encoding") or "").strip().lower()
+            if not no_body and content_encoding not in ("", "identity"):
+                rt.write_audit(
+                    {
+                        "ts": round(time.time(), 3),
+                        "cabin_id": lease.cabin_id,
+                        "ip": client_ip,
+                        "provider": provider,
+                        "account": slot.name,
+                        "path": raw_path,
+                        "status": 502,
+                        "upstream_status": status_code,
+                        "latency_ms": int((time.monotonic() - started) * 1000),
+                        "error": "upstream_encoded_body",
+                    }
+                )
+                self._send_json(502, {"error": "upstream_encoded_body"})
+                return
+
             self.send_response(status_code, upstream_resp.reason)
             for k, v in upstream_resp.getheaders():
                 kl = k.lower()
@@ -616,11 +653,10 @@ class BrokerServer:
                 if port == 0 or port not in seen_ports:
                     seen_ports.append(port)
             for port in seen_ports:
-                srv = _BrokerHTTPServer((cfg.https_host, port), _BrokerHandler, self.runtime)
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                 ctx.load_cert_chain(certfile=str(cfg.tls_cert), keyfile=str(cfg.tls_key))
-                srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+                srv = _BrokerHTTPServer((cfg.https_host, port), _BrokerHandler, self.runtime, tls_context=ctx)
                 bound_port = int(srv.server_address[1])
                 self.https_ports.append(bound_port)
                 self._servers.append((f"https:{cfg.https_host}:{bound_port}", srv))

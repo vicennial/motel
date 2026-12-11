@@ -55,10 +55,13 @@ motel labels but no record is an orphan: reported, never adopted.
 5. A room is moved or deleted only while its floor's mount point is a mount of the floor's own verified
    device (checked before and after mounting, and again before every move or delete). Busy (exit 4) means:
    a mount sits at or under the room, or a process holds the floor's filesystem by cwd, root, exe, open file or
-   mapping. Evidence is by device, so containers and other mount namespaces count. For a room, a reference from
-   another mount namespace is placed by walking its path below `/proc/PID/root` (no symlink followed, no `..`)
-   and comparing the directory identities with the room's; a reference that cannot be placed at all blocks every
-   room on that floor. A reference is only stat'ed when its mount (`mnt_id` from `/proc/PID/fdinfo`, looked up in
+   mapping. Evidence is by device, so containers and other mount namespaces count. The scanner translates
+   the room and the held path using the mount points and roots from each namespace's mountinfo. This keeps
+   a room busy even through an external bind mount of a subdirectory. Without mount metadata, the scanner
+   checks the object's identity under the floor or walks below `/proc/PID/root` (no symlinks or `..`).
+   A walk can rule out a room only if it includes the floor directory and ends at the held object.
+   Unresolved aliases block every room on the floor.
+   A reference is only stat'ed when its mount (`mnt_id` from `/proc/PID/fdinfo`, looked up in
    the process's mountinfo) is not known to be on another device, so a hung network mount elsewhere is not touched.
    An unlinked ("(deleted)") file holds the floor, not a room. The scan runs in a child
    process with a hard timeout (a hung NFS or FUSE mount cannot freeze the desk while it holds the lock);

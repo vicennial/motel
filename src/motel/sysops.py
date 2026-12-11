@@ -103,29 +103,37 @@ def fdinfo_mnt_id(path: str) -> int | None:
 
 
 def mount_table(mountinfo_path: str) -> list | None:
-    """[(mount id, 'major:minor', mount point)] in file order from a mountinfo file, or None if unreadable.
-    Mount points are relative to that process's root, like the paths its /proc links show."""
+    """[(mount id, 'major:minor', mount point, root)] in file order from a mountinfo file, or None if unreadable.
+    Mount points are relative to that process's root, like the paths its /proc links show; ``root`` is the
+    directory of the filesystem the mount shows (not "/" for a bind mount of a subdirectory)."""
     try:
         with open(mountinfo_path, encoding="utf-8", errors="replace") as handle:
             rows = [line.split() for line in handle]
     except OSError:
         return None
-    return [(int(f[0]), f[2], _unescape(f[4])) for f in rows if len(f) >= 5 and f[0].isdigit()]
+    return [(int(f[0]), f[2], _unescape(f[4]), _unescape(f[3])) for f in rows if len(f) >= 5 and f[0].isdigit()]
 
 
-def device_of_path(table: list, target: str) -> str | None:
-    """'major:minor' of the mount that holds ``target`` (a path as the process sees it): the longest mount point
-    that is a prefix, the later entry winning a tie (an over-mount). None when it cannot be told."""
+def mount_of_path(table: list, target: str) -> tuple | None:
+    """The mount table row that holds ``target`` (a path as the process sees it): the longest mount point that
+    is a prefix, the later entry winning a tie (an over-mount). None when it cannot be told."""
     if not target.startswith("/"):
         return None  # "(unreachable)/..." and the like
     if target.endswith(" (deleted)"):
         target = target[:-len(" (deleted)")]
     best = None
-    for _, mm, mp in table:
+    for row in table:
+        mp = row[2]
         base = mp.rstrip("/")
-        if (mp == "/" or target == mp or target.startswith(base + "/")) and (best is None or len(mp) >= len(best[0])):
-            best = (mp, mm)
-    return best[1] if best else None
+        if (mp == "/" or target == mp or target.startswith(base + "/")) and (best is None or len(mp) >= len(best[2])):
+            best = row
+    return best
+
+
+def device_of_path(table: list, target: str) -> str | None:
+    """'major:minor' of the mount that holds ``target`` (see ``mount_of_path``). None when it cannot be told."""
+    row = mount_of_path(table, target)
+    return row[1] if row else None
 
 
 def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat_fn=os.stat,
@@ -136,11 +144,10 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
     floor's filesystem, whatever path it sees (containers, chroots and other mount namespaces see other paths).
     - Floor level (``floor_mp`` is None, ``path`` is the mount point): any such reference is a hit.
     - Room level (``path`` is the room directory, ``floor_mp`` the floor's mount point): the reference is placed
-      by identity. A path that leads to the object the process holds is judged by name. Otherwise (another mount
-      namespace) the path is walked below ``/proc/PID/root`` and the room's own (device, inode) must be among its
-      ancestors. A reference that is not inside the room is not a hit; one that cannot be resolved at all is
-      conservatively a hit. An unlinked file ("(deleted)") has no place any more: it does not hold a room, it
-      still holds the floor.
+      by translating both paths through their respective mount roots. Without mount metadata, use a verified
+      name under the floor or walk below /proc/PID/root. A walk can exclude a room only if it includes the floor
+      and ends at the held object. Unresolved references count as hits. An unlinked file ("(deleted)") still
+      holds the floor but does not hold a room.
 
     To avoid touching unrelated filesystems, a reference is only stat'ed when its mount is not known to be on
     another device. For a descriptor the mount is its ``mnt_id`` in /proc/PID/fdinfo; for cwd, root and exe it is
@@ -149,16 +156,37 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
     not touched; ``RealSysOps.holders`` still runs the scan in a child process with a hard timeout as a backstop.
     """
     path = path.rstrip("/")
-    floor_dev = stat_fn(floor_mp or path).st_dev
+    floor_stat = stat_fn(floor_mp or path)
+    floor_dev = floor_stat.st_dev
     key = f"{os.major(floor_dev):02x}:{os.minor(floor_dev):02x}"
     mm_key = f"{os.major(floor_dev)}:{os.minor(floor_dev)}"
     prefix = path + "/"
-    room_ident = None
+    floor_ident = (floor_dev, floor_stat.st_ino)
+    floor_prefix = (floor_mp or "").rstrip("/") + "/"
+
+    def filesystem_path(target: str, mount: tuple) -> str | None:
+        """Translate a namespace path through its mount point and mount root."""
+        mp, root = mount[2].rstrip("/"), mount[3]
+        if target != mp and not target.startswith(mp + "/"):
+            return None
+        return root.rstrip("/") + target[len(mp):] or "/"
+
+    room_ident = room_rel = None
     if floor_mp is not None:
         room_stat = stat_fn(path)
         room_ident = (room_stat.st_dev, room_stat.st_ino)
+        local = mount_table(os.path.join(proc_root, "self", "mountinfo"))
+        floor_mount = mount_of_path(local or [], floor_mp)
+        if floor_mount and floor_mount[1] == mm_key and path.startswith(floor_prefix):
+            room_rel = filesystem_path(path, floor_mount)
 
-    def named_inside(target: str, ident: tuple) -> bool | None:
+    def placed(target: str, mount: tuple) -> bool:
+        rel = filesystem_path(target, mount)
+        if room_rel is None or rel is None:
+            return True  # cannot be placed: assume it is in the room
+        return rel == room_rel or rel.startswith(room_rel + "/")
+
+    def named_inside(target: str, ident: tuple, mount: tuple | None) -> bool | None:
         """True/False when the name leads to the held object, None when it does not."""
         try:
             again = stat_fn(target)
@@ -166,19 +194,28 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
             return None
         if (again.st_dev, again.st_ino) != ident:
             return None
-        return target == path or target.startswith(prefix)
+        if mount is not None:
+            return placed(target, mount)
+        if target == path or target.startswith(prefix):
+            return True
+        # Outside the room only when the name is under the floor's own mount point; any other name is an alias
+        # (a bind mount elsewhere) whose place is not established: assume it is in the room.
+        return not target.startswith(floor_prefix)
 
-    def inside(base: str, target: str, ident: tuple) -> bool:
+    def inside(base: str, target: str, ident: tuple, mount: tuple | None = None) -> bool:
         if floor_mp is None:
             return True
         if target.startswith("/"):
-            verdict = named_inside(target, ident)
+            verdict = named_inside(target, ident, mount)
             if verdict is not None:
                 return verdict
             if target.endswith(" (deleted)"):
                 return False
+            if mount is not None:
+                return placed(target, mount)
             chain = resolve_fn(os.path.join(base, "root"), target)
-            if chain is not None:
+            # A bind of a subdirectory can hide the room from an otherwise successful walk.
+            if chain and chain[-1] == ident and floor_ident in chain:
                 return room_ident in chain
         return True  # cannot be placed: assume it is in the room
 
@@ -190,7 +227,7 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
     for pid in pids:
         base = os.path.join(proc_root, pid)
         table = mount_table(os.path.join(base, "mountinfo"))
-        mounts = None if table is None else {mid: mm for mid, mm, _ in table}
+        mounts = None if table is None else {row[0]: row for row in table}
         links = [(os.path.join(base, name), None) for name in ("cwd", "root", "exe")]
         try:
             links += [(os.path.join(base, "fd", fd), fd) for fd in os.listdir(os.path.join(base, "fd"))]
@@ -198,15 +235,16 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
             pass
         hit = False
         for link, fd_name in links:
+            mount = None
             if table is not None:
                 if fd_name:
-                    other = mounts.get(fdinfo_mnt_id(os.path.join(base, "fdinfo", fd_name)))
+                    mount = mounts.get(fdinfo_mnt_id(os.path.join(base, "fdinfo", fd_name)))
                 else:
                     try:
-                        other = device_of_path(table, os.readlink(link))
+                        mount = mount_of_path(table, os.readlink(link))
                     except OSError:
-                        other = None
-                if other is not None and other != mm_key:
+                        mount = None
+                if mount is not None and mount[1] != mm_key:
                     continue  # known to live on another device: do not stat it
             try:
                 st = stat_fn(link)
@@ -218,7 +256,7 @@ def scan_holders(proc_root: str, path: str, floor_mp: str | None = None, *, stat
                 target = os.readlink(link)
             except OSError:
                 target = ""
-            if inside(base, target, (st.st_dev, st.st_ino)):
+            if inside(base, target, (st.st_dev, st.st_ino), mount):
                 hit = True
                 break
         if not hit:
