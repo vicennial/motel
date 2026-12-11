@@ -113,7 +113,8 @@ class InstallTest(unittest.TestCase):
         env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": "/nonexistent"}
         proc = subprocess.run([sys.executable, "-I", str(script), "--version"], capture_output=True, text=True, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(proc.stdout.startswith("motel 0.2.1"))
+        from motel import __version__
+        self.assertTrue(proc.stdout.startswith(f"motel {__version__}"))
 
     def test_no_pycache_or_tests_are_installed(self):
         self.run_sh("--users", "alice")

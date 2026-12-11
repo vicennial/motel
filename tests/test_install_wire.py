@@ -651,7 +651,8 @@ class UpgradeFromItselfTest(unittest.TestCase):
         proc = self.run_from(installed_lib, "--upgrade")  # the default --src is where the module lives: the installed copy
         self.assertEqual(proc.returncode, 2, proc.stdout)
         self.assertIn("installed copy itself", proc.stderr)
-        self.assertIn("version 0.2.1", proc.stderr)
+        from motel import __version__
+        self.assertIn(f"version {__version__}", proc.stderr)
         self.assertIn("sudo uvx --from motel motel install --upgrade", proc.stderr)   # a command that works as printed
         self.assertNotIn("X.Y.Z", proc.stderr)
         self.assertEqual((installed_lib / "motel/desk.py").read_text(), before)
