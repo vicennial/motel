@@ -1,0 +1,362 @@
+"""End-to-end loopback tests for ``motel.broker.proxy`` (swap-on-access, streaming, guards, redaction)."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from motel.broker.proxy import BrokerConfig, BrokerServer, is_clean_path, match_provider
+
+
+class _MockUpstreamHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    received: list[dict] = []
+    slow_gate: threading.Event | None = None
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _record_and_reply(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else b""
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        self.__class__.received.append({"method": self.command, "path": self.path, "headers": hdrs, "body": body})
+
+        # Slow hold endpoint for concurrency testing.
+        if self.headers.get("x-test-slow") == "1" and self.__class__.slow_gate is not None:
+            self.__class__.slow_gate.wait(timeout=5.0)
+
+        # SSE chunked streaming test.
+        if self.headers.get("x-test-stream") == "1":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Set-Cookie", "upstream_sid=should_be_stripped")
+            self.end_headers()
+            for part in (b"data: chunk-1\n\n", b"data: chunk-2\n\n"):
+                self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+
+        # Reflected upstream secret test (split across chunks to verify StreamSecretScrubber).
+        if self.headers.get("x-test-echo-secret") == "1":
+            leaked = hdrs.get("authorization", "") or hdrs.get("x-api-key", "") or hdrs.get("x-goog-api-key", "")
+            secret = leaked.split()[-1] if leaked else ""
+            mid = len(secret) // 2
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("X-Echo", f"hdr-{secret}-end")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (f"before-{secret[:mid]}".encode(), f"{secret[mid:]}-after".encode()):
+                self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+
+        # Redirect test (must NOT be followed by the broker).
+        if self.headers.get("x-test-redirect") == "1":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/never-follow")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        reply = json.dumps({"ok": True, "path": self.path, "seen_auth": hdrs.get("authorization") or hdrs.get("x-api-key") or hdrs.get("x-goog-api-key")}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.send_header("Set-Cookie", "bad=1")
+        self.end_headers()
+        self.wfile.write(reply)
+
+    do_GET = _record_and_reply
+    do_POST = _record_and_reply
+
+
+@pytest.fixture()
+def broker_env(tmp_path):
+    class Handler(_MockUpstreamHandler):
+        received: list[dict] = []
+        slow_gate = threading.Event()
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    up_port = upstream.server_address[1]
+    up_thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    up_thread.start()
+    up_url = f"http://127.0.0.1:{up_port}"
+
+    # Create synthetic credential files (no real secret patterns).
+    claude_tok = tmp_path / "claude.tok"
+    claude_tok.write_text("real-claude-oauth-val", encoding="utf-8")
+    codex_json = tmp_path / "codex.json"
+    codex_json.write_text(json.dumps({"tokens": {"access_token": "real-codex-jwt-val", "account_id": "acct-42"}}), encoding="utf-8")
+    openai_key = tmp_path / "openai.key"
+    openai_key.write_text("real-openai-key-val", encoding="utf-8")
+    gemini_key = tmp_path / "gemini.key"
+    gemini_key.write_text("real-gemini-key-val", encoding="utf-8")
+
+    pool_file = tmp_path / "pool.json"
+    pool_file.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"name": "claude-1", "provider": "anthropic", "kind": "anthropic_oauth", "priority": 10, "max_concurrent": 4, "token_file": str(claude_tok)},
+                    {"name": "codex-1", "provider": "codex_oauth", "kind": "codex_oauth", "priority": 10, "max_concurrent": 4, "cred_file": str(codex_json)},
+                    {"name": "openai-1", "provider": "openai_api", "kind": "openai_api_key", "priority": 50, "max_concurrent": 4, "token_file": str(openai_key)},
+                    {"name": "gemini-1", "provider": "gemini_api", "kind": "gemini_api_key", "priority": 10, "max_concurrent": 4, "token_file": str(gemini_key)},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = BrokerConfig(
+        db_path=tmp_path / "leases.db",
+        pool_path=pool_file,
+        audit_path=tmp_path / "audit.jsonl",
+        tls_cert=None,
+        tls_key=None,
+        https_port=None,
+        https_alt_port=None,
+        loopback_port=0,
+        upstreams={
+            "anthropic": up_url,
+            "codex_oauth": up_url,
+            "openai_api": up_url,
+            "gemini_api": up_url,
+        },
+    )
+    server = BrokerServer(cfg)
+    server.start()
+    try:
+        yield server, Handler, tmp_path
+    finally:
+        Handler.slow_gate.set()
+        server.stop()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def _req(port: int, method: str, target: str, headers: dict[str, str] | None = None, body: bytes | None = None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, target, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def test_path_hygiene_and_route_matching():
+    assert is_clean_path("/v1/messages")
+    assert not is_clean_path("/v1/../messages")
+    assert not is_clean_path("/v1/%2e%2e/messages")
+    assert not is_clean_path("/v1//messages")
+    assert not is_clean_path("http://evil.example/v1/messages")
+
+    assert match_provider("POST", "/v1/messages") == "anthropic"
+    assert match_provider("POST", "/backend-api/codex/responses") == "codex_oauth"
+    assert match_provider("POST", "/v1/responses") == "openai_api"
+    assert match_provider("GET", "/v1beta/models") == "gemini_api"
+    assert match_provider("POST", "/v1beta/models/gemini-2.5-flash:streamGenerateContent") == "gemini_api"
+    assert match_provider("POST", "/v1beta/models/gemini-2.5-flash:deleteModel") is None
+    assert match_provider("DELETE", "/v1/messages") is None
+
+
+def test_swap_all_providers_streaming_and_audit_clean(broker_env):
+    server, handler, tmp_path = broker_env
+    port = server.loopback_port
+    issued = server.runtime.store.issue("cabin-1", ttl_seconds=600)
+    tok = issued.token
+
+    # 1. Anthropic OAuth swap + cookie/X-Forwarded stripping + Set-Cookie stripping.
+    status, hdrs, body = _req(
+        port,
+        "POST",
+        "/v1/messages",
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Cookie": "client_secret=abc",
+            "X-Forwarded-For": "203.0.113.99",
+            "Anthropic-Version": "2023-06-01",
+            "Content-Type": "application/json",
+        },
+        body=b'{"model":"claude-sonnet"}',
+    )
+    assert status == 200
+    assert "Set-Cookie" not in hdrs
+    last = handler.received[-1]
+    assert last["headers"]["authorization"] == "Bearer real-claude-oauth-val"
+    assert "cookie" not in last["headers"]
+    assert "x-forwarded-for" not in last["headers"]
+    assert last["headers"]["anthropic-version"] == "2023-06-01"
+    # Note: our test upstream echoed seen_auth in JSON, so broker scrubbed it!
+    assert b"real-claude-oauth-val" not in body
+    assert b"<REDACTED_SECRET>" in body
+
+    # 2. Codex OAuth swap injects chatgpt-account-id and replaces client placeholder.
+    status, _hdrs, _body = _req(
+        port,
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {tok}", "ChatGPT-Account-Id": "forged"},
+        body=b"{}",
+    )
+    assert status == 200
+    last = handler.received[-1]
+    assert last["headers"]["authorization"] == "Bearer real-codex-jwt-val"
+    assert last["headers"]["chatgpt-account-id"] == "acct-42"
+
+    # 3. Gemini API accepts ?key=oa_cred_... and strips ?key= before forwarding while injecting x-goog-api-key.
+    status, _hdrs, _body = _req(
+        port,
+        "POST",
+        f"/v1beta/models/gemini-2.5-flash:generateContent?key={tok}&alt=sse",
+        body=b"{}",
+    )
+    assert status == 200
+    last = handler.received[-1]
+    assert last["headers"]["x-goog-api-key"] == "real-gemini-key-val"
+    assert "key=" not in last["path"]
+    assert "alt=sse" in last["path"]
+
+    # 4. SSE streaming passthrough works end-to-end.
+    status, hdrs, body = _req(
+        port,
+        "POST",
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {tok}", "X-Test-Stream": "1"},
+        body=b"{}",
+    )
+    assert status == 200
+    assert body == b"data: chunk-1\n\ndata: chunk-2\n\n"
+    assert "Set-Cookie" not in hdrs
+
+    # 5. Split-chunk reflected secret scrubbing in both headers and body.
+    status, hdrs, body = _req(
+        port,
+        "POST",
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {tok}", "X-Test-Echo-Secret": "1"},
+        body=b"{}",
+    )
+    assert status == 500
+    assert b"real-claude-oauth-val" not in body
+    assert b"before-<REDACTED_SECRET>-after" == body
+    assert "real-claude-oauth-val" not in hdrs.get("X-Echo", "")
+
+    # 6. Redirect is NOT followed.
+    status, hdrs, _body = _req(
+        port,
+        "POST",
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {tok}", "X-Test-Redirect": "1"},
+        body=b"{}",
+    )
+    assert status == 302
+    assert hdrs.get("Location") == "http://127.0.0.1:1/never-follow"
+
+    # 7. Audit log has zero raw secrets or lease tokens.
+    audit_text = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    assert tok not in audit_text
+    assert "real-claude-oauth-val" not in audit_text
+    assert "real-codex-jwt-val" not in audit_text
+    assert "real-gemini-key-val" not in audit_text
+    records = [json.loads(line) for line in audit_text.splitlines() if line.strip()]
+    assert len(records) >= 5
+    assert records[0]["cabin_id"] == "cabin-1"
+
+
+def test_security_guards_limits_and_instant_revocation(broker_env):
+    server, handler, _tmp_path = broker_env
+    port = server.loopback_port
+
+    # Loopback /healthz works.
+    status, _hdrs, body = _req(port, "GET", "/healthz")
+    assert status == 200
+    health = json.loads(body)
+    assert health["ok"] is True
+    assert health["pool"]["anthropic"]["ready"] == 1
+
+    # Disallowed routes / traversal / CONNECT are rejected 403 before auth.
+    for method, target in (
+        ("GET", "/etc/passwd"),
+        ("POST", "/v1/../v1/messages"),
+        ("POST", "/v1/%2e%2e/messages"),
+        ("GET", "/v1/messages"),
+        ("CONNECT", "example.com:443"),
+    ):
+        status, _hdrs, _body = _req(port, method, target)
+        assert status == 403, (method, target, status)
+
+    # Missing or bogus token -> 401.
+    status, _hdrs, _body = _req(port, "POST", "/v1/messages", body=b"{}")
+    assert status == 401
+
+    # IP lock mismatch -> 403 (client is 127.0.0.1).
+    locked = server.runtime.store.issue("cabin-ip", ttl_seconds=600, allowed_ip="203.0.113.55")
+    status, _hdrs, body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {locked.token}"}, body=b"{}")
+    assert status == 403
+    assert json.loads(body)["error"] == "lease_ip_mismatch"
+
+    # Pool restriction -> 403.
+    only_codex = server.runtime.store.issue("cabin-codex", ttl_seconds=600, pool="codex_oauth")
+    status, _hdrs, body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {only_codex.token}"}, body=b"{}")
+    assert status == 403
+    assert json.loads(body)["error"] == "provider_not_allowed_for_lease"
+
+    # Concurrency limit -> 429 + Retry-After.
+    conc_lease = server.runtime.store.issue("cabin-conc", ttl_seconds=600, max_concurrency=1, rpm=60)
+    handler.slow_gate.clear()
+    first_result: list[int] = []
+
+    def _slow_call():
+        st, _, _ = _req(
+            port,
+            "POST",
+            "/v1/messages",
+            headers={"Authorization": f"Bearer {conc_lease.token}", "X-Test-Slow": "1"},
+            body=b"{}",
+        )
+        first_result.append(st)
+
+    t = threading.Thread(target=_slow_call, daemon=True)
+    t.start()
+    # Wait until the slow request is inflight.
+    deadline = time.monotonic() + 3.0
+    while server.runtime.total_inflight < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.runtime.total_inflight == 1
+
+    status, hdrs, body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {conc_lease.token}"}, body=b"{}")
+    assert status == 429
+    assert hdrs.get("Retry-After") == "2"
+    assert json.loads(body)["error"] == "cabin_concurrency_exceeded"
+
+    handler.slow_gate.set()
+    t.join(timeout=3.0)
+    assert first_result == [200]
+
+    # RPM limit -> 429 + Retry-After.
+    rpm_lease = server.runtime.store.issue("cabin-rpm", ttl_seconds=600, max_concurrency=4, rpm=2)
+    assert _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {rpm_lease.token}"}, body=b"{}")[0] == 200
+    assert _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {rpm_lease.token}"}, body=b"{}")[0] == 200
+    status, hdrs, body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {rpm_lease.token}"}, body=b"{}")
+    assert status == 429
+    assert hdrs.get("Retry-After") == "5"
+    assert json.loads(body)["error"] == "cabin_rpm_exceeded"
+
+    # Instant revocation -> 401 on the very next request.
+    assert server.runtime.store.revoke(cabin_id="cabin-conc") == 1
+    status, _hdrs, _body = _req(port, "POST", "/v1/messages", headers={"Authorization": f"Bearer {conc_lease.token}"}, body=b"{}")
+    assert status == 401
