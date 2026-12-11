@@ -33,6 +33,7 @@ motel omnigent setup --image omnigent               # 4. Omnigent: drop-in sandb
 | Word | What it is | Status |
 |---|---|---|
 | **Cabin** | A disposable server in your own cloud project: check in, use over SSH or `cabin run`, check out. Checkout deletes it, with no restore. | Experimental, Hetzner only |
+| **Broker** | `motel broker`: standalone swap-on-access HTTPS `:443` credential proxy so cabin swarms call Claude, Codex, OpenAI and Gemini with zero real keys on disk. | New in 0.3.0, stdlib only |
 | **Tour** | N bounded agent jobs, each on its own fresh cabin, with a budget each. Commits come back as a branch you review. | Experimental, Hetzner only |
 | **Room** | A private `0700` directory on a temporary cloud volume, with a size and a checkout time. | Core feature |
 | **Floor** | The shared volume that holds many rooms, attached to your host. A **suite** is a room with a floor of its own. | Core feature |
@@ -237,6 +238,30 @@ guests = [{ id = "fix-auth", prompt = "Fix the failing tests in tests/auth." },
 `motel tour start tour.toml`, then `motel tour wait ID`, then `motel tour fetch ID fix-auth` imports the commits
 as a branch you review (never merged for you). The output is untrusted. An operator can opt in to their own Claude login
 instead of an API key, with real risks. See [docs/tours.md](https://github.com/vicennial/motel/blob/main/docs/tours.md).
+
+## How do I run a 40-agent swarm without putting keys on cabins?
+
+Run `motel broker` on a dedicated small VM (TLS `:443`, stdlib only, zero third-party runtime dependencies). Every cabin
+gets only a short-lived synthetic `oa_cred_*` lease token (TTL, instant revocation, optional source-IP lock, concurrency
+and 60s RPM caps), while real provider OAuth tokens and API keys stay on the broker host and pool across priority tiers
+(for example, OAuth accounts overflowing cleanly to API keys when saturated).
+
+```bash
+# On the broker host (TLS :443 passes strict cabin egress firewalls)
+motel broker serve --https-port 443 --https-alt-port 8443
+
+# Mint an IP-locked lease for a cabin (--token-only is safe for shell capture)
+TOKEN=$(motel broker issue --cabin worker-01 --ttl 4h --ip 203.0.113.10 \
+  --max-concurrency 20 --rpm 200 --public-host broker.example.com --token-only)
+
+# Instant kill switch before checkout
+motel broker revoke --cabin worker-01
+```
+
+Supports Claude CLI, Codex CLI (injecting `chatgpt-account-id` and excluding broker tokens from child test subprocesses
+via `[shell_environment_policy]`), OpenAI API, and Gemini API (stripping `?key=` placeholders), plus `motel broker scrub`
+for worker logs and `motel broker mint-dispatch` for least-privilege SSH `ForceCommand` minting from multiple controller
+hosts. Full guide and threat model: [docs/broker.md](https://github.com/vicennial/motel/blob/main/docs/broker.md).
 
 ## Can Omnigent run sessions on motel cabins?
 

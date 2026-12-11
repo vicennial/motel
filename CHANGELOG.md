@@ -5,6 +5,26 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- `motel broker` (`src/motel/broker/`, [docs/broker.md](docs/broker.md)): standalone, zero-dependency (Python 3.11+
+  standard library only) swap-on-access HTTPS credential broker for running multi-agent coding swarms on disposable
+  cabins with zero real provider credentials on cabin disks:
+  - `motel broker serve`: multi-listener streaming reverse proxy binding TLS `:443` by default (passes strict cabin
+    egress firewalls) plus optional `:8443` alias and loopback-only `:8444` `/healthz`, strict route allowlist and path
+    hygiene, no redirect following, header and Gemini `?key=` stripping, cross-chunk streaming secret redaction, and
+    metadata-only `audit.jsonl`.
+  - Multi-account hot-reloaded `pool.json` (`anthropic_oauth`, `anthropic_api_key`, `codex_oauth` with
+    `chatgpt-account-id`, `openai_api_key`, `gemini_api_key`) with ascending priority tiers (OAuth overflowing cleanly
+    to API keys) and reload-safe least-inflight round-robin scheduling.
+  - SQLite WAL lease store (`leases.db`) storing SHA-256 hashes only (`hmac.compare_digest`), TTLs, instant
+    `motel broker revoke`, optional source-IP lock, per-cabin concurrency and 60s RPM caps, and provider pool filters.
+  - Swarm-safe CLI helpers: `issue --token-only` (and `--json` keeping raw tokens strictly at top-level `.token`),
+    generated Codex `config.toml` with `[shell_environment_policy]` excluding broker tokens from child test processes,
+    `motel broker scrub` log filter, and `motel broker mint-dispatch` SSH `ForceCommand` allowlist for least-privilege
+    remote controller hosts.
+
 ## [0.2.1] - 2026-12-04
 
 ### Added
@@ -164,6 +184,8 @@ front desk holds the cloud token, so the agent never sees it.
 - The front desk needs Linux. `motel try` is plain Python and is tested on Linux only.
 - Monthly caps are estimates from size times price, not limits the provider enforces.
 
-[Unreleased]: https://github.com/vicennial/motel/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/vicennial/motel/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/vicennial/motel/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/vicennial/motel/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/vicennial/motel/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/vicennial/motel/releases/tag/v0.1.0
