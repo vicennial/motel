@@ -6,8 +6,11 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from helpers import Fixture, toml_with
 from motel.errors import InventoryIncomplete, NotFound, ProviderError
 from motel.providers.hetzner import HetznerProvider
+from motel.rooms import Rooms
+from motel.sysops import GIB
 
 
 class FakeHetzner:
@@ -127,6 +130,68 @@ class HetznerTest(unittest.TestCase):
         self.p.detach(vid)
         self.assertEqual(self.p.get_volume(vid).server_id, None)
         self.assertTrue(any(r[1].startswith("/actions/") for r in self.api.requests))
+
+    def _occupied_floor(self):
+        fx = Fixture(toml_with(max_floors=1))
+        self.addCleanup(fx.close)
+        fx.ctx.provider = self.p
+        fx.rooms = Rooms(fx.ctx)
+        vid = str(self.api.next_id)
+        dev = self.p.device_path(vid)
+        fx.sysops.serial_override[dev] = vid
+        fx.sysops.sizes[dev] = 50 * GIB
+        fx.checkin(40)
+        return fx, dev
+
+    def test_lost_resize_poll_grows_the_filesystem_once(self):
+        fx, dev = self._occupied_floor()
+        self.api.fail[("GET", "/actions/7")] = [503] * 5
+        with self.assertRaises(ProviderError) as raised:
+            fx.checkin(30)
+        self.assertTrue(raised.exception.indeterminate)
+        floor = fx.ctx.store.floors()[0]
+        self.assertEqual(floor["size_gb"], 70)
+        self.assertIn("resize_pending", floor)
+        self.assertEqual(floor["fs_grow_from"], 50 * GIB)
+        self.assertNotIn(("grow_fs", dev), fx.sysops.calls)
+
+        fx.sysops.sizes[dev] = 70 * GIB
+        for _ in range(3):
+            self.assertTrue(fx.rooms.reap(True)["ok"])
+            self.assertEqual(fx.sysops.calls.count(("grow_fs", dev)), 1)
+        floor = fx.ctx.store.floors()[0]
+        for key in ("resize_pending", "fs_grow_pending", "fs_grow_from"):
+            self.assertNotIn(key, floor)
+        fx.checkin(30)
+        requests = [r[:2] for r in self.api.requests]
+        self.assertEqual(requests.count(("GET", "/actions/7")), 5)
+        self.assertEqual(requests.count(("POST", "/volumes/100/actions/resize")), 1)
+
+    def test_failed_action_with_a_larger_volume_still_schedules_growth(self):
+        fx, dev = self._occupied_floor()
+        self.api.action_poll = {"status": "error", "command": "resize"}
+        with self.assertRaises(ProviderError) as raised:
+            fx.checkin(30)
+        self.assertFalse(raised.exception.indeterminate)
+        floor = fx.ctx.store.floors()[0]
+        self.assertEqual(floor["size_gb"], 70)
+        self.assertNotIn("resize_pending", floor)
+        self.assertTrue(floor["fs_grow_pending"])
+        self.assertEqual(floor["fs_grow_from"], 50 * GIB)
+        fx.sysops.sizes[dev] = 70 * GIB
+        self.assertTrue(fx.rooms.reap(True)["ok"])
+        self.assertEqual(fx.sysops.calls.count(("grow_fs", dev)), 1)
+
+    def test_rejected_resize_releases_the_reservation(self):
+        fx, _ = self._occupied_floor()
+        self.api.fail[("POST", "/volumes/100/actions/resize")] = [422]
+        with self.assertRaises(ProviderError) as raised:
+            fx.checkin(30)
+        self.assertFalse(raised.exception.indeterminate)
+        floor = fx.ctx.store.floors()[0]
+        self.assertEqual(floor["size_gb"], 50)
+        for key in ("resize_pending", "fs_grow_pending", "fs_grow_from"):
+            self.assertNotIn(key, floor)
 
     def test_delete_and_not_found(self):
         self.p.create_volume("motel-x", 10, "fsn1", {}, server_id=None)

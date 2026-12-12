@@ -36,6 +36,7 @@ POOL_SCHEMA = "motel-pool/v1"
 POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 DEFAULT_POOL_TTL = "1h"
 MIN_REMAINING = timedelta(minutes=8)
+LEASES_DIR = ".leases"  # per-lease use locks shared by pools and direct runs; not a valid pool name
 
 
 def validate_pool_name(name: str | None) -> str:
@@ -215,11 +216,15 @@ def evaluate_live(view: dict, now: datetime) -> tuple[bool, str, bool]:
 class CabinLock:
     """Non-blocking per-cabin ``fcntl.flock`` lockfile handle."""
 
-    def __init__(self, fd: int, path: str):
+    def __init__(self, fd: int, path: str, inner: CabinLock | None = None):
         self._fd: int | None = fd
         self.path = path
+        self._inner = inner
 
     def release(self, *, unlink: bool = False) -> None:
+        inner, self._inner = self._inner, None
+        if inner is not None:
+            inner.release(unlink=unlink)
         fd = self._fd
         if fd is None:
             return
@@ -350,13 +355,38 @@ class PoolStore:
             raise Usage(f"bad cabin id {lease_id!r}", "motel cabin ls")
         return os.path.join(self.pool_dir(name), f"{lease_id}.lock")
 
+    def lease_lock_path(self, lease_id: str) -> str:
+        if not LEASE_ID_RE.fullmatch(lease_id or ""):
+            raise Usage(f"bad cabin id {lease_id!r}", "motel cabin ls")
+        return os.path.join(self.root, LEASES_DIR, f"{lease_id}.lock")
+
+    def try_lock_lease(self, lease_id: str, *, shared: bool = False) -> CabinLock | None:
+        """Non-blocking per-lease use lock, independent of the pool name. Pool selection and drain take it
+        exclusively; direct ``run --cabin`` and ``ssh`` take it shared. None if an incompatible holder exists."""
+        path = self.lease_lock_path(lease_id)
+        _ensure_dir(self.root)
+        _ensure_dir(os.path.dirname(path))
+        return self._flock(path, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+
     def try_lock_cabin(self, name: str, lease_id: str) -> CabinLock | None:
-        """Acquire a non-blocking exclusive ``flock`` on ``<pool>/<lease_id>.lock``, or return None if busy."""
+        """Acquire a non-blocking exclusive ``flock`` on ``<pool>/<lease_id>.lock`` and on the cabin's per-lease
+        use lock, or return None if either is busy."""
         self._ensure_pool_dir(name)
-        path = self.lock_path(name, lease_id)
+        lock = self._flock(self.lock_path(name, lease_id), fcntl.LOCK_EX)
+        if lock is None:
+            return None
+        lease = self.try_lock_lease(lease_id)
+        if lease is None:
+            lock.release()
+            return None
+        lock._inner = lease
+        return lock
+
+    @staticmethod
+    def _flock(path: str, mode: int) -> CabinLock | None:
         fd = _open_lockfile(path)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(fd)
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
@@ -380,8 +410,11 @@ class PoolStore:
         return CabinLock(fd, path)
 
     def is_cabin_locked(self, name: str, lease_id: str) -> bool:
-        """Non-blocking probe: True when another process currently holds the cabin's lockfile."""
-        path = self.lock_path(name, lease_id)
+        """Non-blocking probe: True when another process currently holds the cabin's pool or per-lease lockfile."""
+        return self._probe(self.lock_path(name, lease_id)) or self._probe(self.lease_lock_path(lease_id))
+
+    @staticmethod
+    def _probe(path: str) -> bool:
         try:
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
         except FileNotFoundError:

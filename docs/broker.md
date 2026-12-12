@@ -153,9 +153,13 @@ motel broker issue --cabin worker-01 --ttl 4h --ip 203.0.113.10 --public-host br
 motel broker list --json
 motel broker status --json
 
-# Instant kill switch (revoke immediately before checking out a cabin)
+# Revoke before checking out a cabin
 motel broker revoke --cabin worker-01
 ```
+
+Revocation blocks new requests immediately. The broker checks in-flight requests for
+revocation every two seconds and stops streams on lease expiry. Interrupted streams
+end without a final chunk and log `lease_revoked_midstream`.
 
 On the cabin, install the broker CA (`/etc/motel-broker/ca.pem`) and configure the agent CLIs with zero credential files on disk:
 

@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -237,6 +238,20 @@ class LeaseStore:
             rpm=int(row[5]),
             expires_at=float(row[6]),
         )
+
+    def is_active(self, lease_id: int, *, now: float | None = None) -> bool:
+        """Fail closed if an in-flight lease can no longer be verified."""
+        if not self.db_path.is_file():
+            return False
+        try:
+            with closing(sqlite3.connect(self.db_path, timeout=2)) as conn:
+                row = conn.execute(
+                    "SELECT revoked_at, expires_at FROM leases WHERE id = ?", (lease_id,)
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        ts = time.time() if now is None else float(now)
+        return row is not None and row[0] is None and float(row[1]) > ts
 
     def touch(self, lease_id: int, *, now: float | None = None) -> None:
         ts = time.time() if now is None else float(now)

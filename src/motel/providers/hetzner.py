@@ -136,7 +136,11 @@ class HetznerProvider:
                     raise ProviderError(f"Hetzner action {current.get('command')} {current.get('id')} timed out",
                                         indeterminate=True)
                 self.sleep(2.0)
-                current = self.request("GET", f"/actions/{int(current['id'])}")["action"]
+                try:
+                    current = self.request("GET", f"/actions/{int(current['id'])}")["action"]
+                except (ProviderError, NotFound) as exc:
+                    # The write was accepted. A failed poll leaves its outcome unknown.
+                    raise ProviderError(exc.message, exc.hint, indeterminate=True) from exc
             if current.get("status") != "success":
                 err = current.get("error") or {}
                 raise ProviderError(f"Hetzner action {current.get('command')} failed: {err.get('code')} {err.get('message')}")

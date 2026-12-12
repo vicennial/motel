@@ -51,6 +51,9 @@ def test_issue_lookup_hash_only_and_touch(tmp_path):
     found = store.lookup(issued.token, now=1_700_000_100.0)
     assert found is not None
     assert found.id == issued.lease.id
+    assert store.is_active(found.id, now=found.expires_at - 1)
+    assert not store.is_active(found.id, now=found.expires_at)
+    assert not store.is_active(found.id + 1, now=found.expires_at - 1)
     assert found.allowed_ip == "203.0.113.10"
     assert store.lookup(issued.token, now=1_700_003_600.0) is None
     assert store.lookup("not-a-valid-prefix", now=1_700_000_100.0) is None
@@ -73,6 +76,7 @@ def test_revoke_single_and_all(tmp_path):
 
     revoked_a = store.revoke(cabin_id="cabin-a", now=1010.0)
     assert revoked_a == 1
+    assert not store.is_active(l1.lease.id, now=1011.0)
     assert store.lookup(l1.token, now=1011.0) is None
     assert store.lookup(l2.token, now=1011.0) is not None
     assert store.active_count(now=1011.0) == 2
