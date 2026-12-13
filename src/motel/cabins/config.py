@@ -24,13 +24,15 @@ DESK = "/usr/local/sbin/motel-desk"
 ACCESS_MODES = ("ssh-allowlist", "tailscale")
 TAG_RE = re.compile(r"^tag:[a-z0-9][a-z0-9-]{0,60}$")
 TS_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
+RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+RECIPE_KEYS = {"script", "server_type", "max_snapshots", "ttl"}
 DEFAULT_DNS = ("185.12.64.1", "185.12.64.2")
 MAX_TTL_PER_CALL = timedelta(hours=24)
 MIN_IDLE = timedelta(minutes=30)          # idle may be made longer, never shorter
 MAX_LIFETIME_LIMIT = timedelta(days=14)
 CABINS_KEYS = {"enabled", "token_file", "access", "types", "default_ttl", "idle_timeout", "max_concurrent",
                "max_eur_per_hour", "location", "max_lifetime", "max_disk_gb", "image", "dns_resolvers",
-               "guest_packages", "tailscale", "release_margin"}
+               "guest_packages", "tailscale", "release_margin", "recipes"}
 TAILSCALE_KEYS = {"tag", "tailnet", "oauth_file", "controller_addresses", "controller_device_id",
                   "allowed_tag_owners", "protected_test_destinations", "protected_device_ids", "probe_ports"}
 
@@ -84,6 +86,19 @@ class TailscaleConfig:
 
 
 @dataclass(frozen=True)
+class BakeRecipe:
+    name: str
+    script: str
+    server_type: str | None
+    max_snapshots: int
+    ttl: timedelta
+
+
+def valid_recipe_name(name: str) -> bool:
+    return isinstance(name, str) and bool(RECIPE_NAME_RE.fullmatch(name)) and not name.isdigit()
+
+
+@dataclass(frozen=True)
 class CabinConfig:
     enabled: bool
     token_file: str
@@ -104,6 +119,7 @@ class CabinConfig:
     release_margin: timedelta = billing.DEFAULT_MARGIN
     source: str = ""
     raw: dict = field(default_factory=dict)
+    recipes: dict[str, BakeRecipe] = field(default_factory=dict)
 
 
 def _is_int(value) -> bool:
@@ -199,6 +215,35 @@ def parse_section(data: dict, *, allow_users=(), source: str = "<dict>") -> Cabi
     if not all(isinstance(p, str) and PACKAGE_RE.fullmatch(p) for p in packages):
         problems.append("cabins.guest_packages must be package names")
 
+    recipes = {}
+    for name, table in get(data, "recipes", dict, {}, "cabins").items():
+        where = f"cabins.recipes.{name}"
+        if not valid_recipe_name(name):
+            problems.append(f"invalid cabin recipe name {name!r} (use 1-24 lowercase letters, digits and hyphens, "
+                            "no leading hyphen or all-digit names)")
+            continue
+        if not isinstance(table, dict):
+            problems.append(f"{where} must be a table")
+            continue
+        for unknown in sorted(set(table) - RECIPE_KEYS):
+            problems.append(f"unknown key {where}.{unknown}")
+        script = get(table, "script", str, "", where)
+        if not script.startswith("/") or posixpath.normpath(script) != script or "\x00" in script:
+            problems.append(f"{where}.script must be a normalised absolute path")
+        server_type = get(table, "server_type", str, None, where)
+        if server_type is not None:
+            if not TYPE_RE.fullmatch(server_type):
+                problems.append(f"{where}.server_type must be a server type name")
+            elif enabled and types and server_type not in types:
+                problems.append(f"{where}.server_type must be in cabins.types")
+        limit = get(table, "max_snapshots", int, 2, where)
+        if not 1 <= limit <= 10:
+            problems.append(f"{where}.max_snapshots must be between 1 and 10")
+        ttl = duration(table, "ttl", "1h", where)
+        if not timedelta(minutes=15) <= ttl <= timedelta(hours=4):
+            problems.append(f"{where}.ttl must be between 15m and 4h")
+        recipes[name] = BakeRecipe(name, script, server_type, limit, ttl)
+
     ts = None
     ts_table = data.get("tailscale")
     if access == "tailscale" or ts_table is not None:
@@ -212,7 +257,7 @@ def parse_section(data: dict, *, allow_users=(), source: str = "<dict>") -> Cabi
         idle_timeout=idle, max_concurrent=max_conc, max_eur_per_hour=float(cap), location=location,
         max_lifetime=max_life, max_disk_gb=max_disk, image=image, dns_resolvers=tuple(dns),
         guest_packages=tuple(packages), tailscale=ts, allow_users=tuple(allow_users), release_margin=margin,
-        source=source, raw=dict(data))
+        source=source, raw=dict(data), recipes=recipes)
 
 
 def _parse_tailscale(table, problems, *, required) -> TailscaleConfig | None:
@@ -293,7 +338,7 @@ def load_config(path: str, *, require_enabled: bool = True) -> CabinConfig:
     return cfg
 
 
-CLEANUP_SKIP = {"enabled", "types", "tailscale", "access"}
+CLEANUP_SKIP = {"enabled", "types", "tailscale", "access", "recipes"}
 
 
 def load_cleanup_config(path: str) -> CabinConfig:

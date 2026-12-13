@@ -42,9 +42,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from datetime import timedelta
+from datetime import UTC, timedelta
 
-from motel.cabins.errors import ApiError, Fail, Guarded, GuardRefused, Incomplete, PolicyRefused, Unavailable, Usage
+from motel.cabins.config import BakeRecipe, valid_recipe_name
+from motel.cabins.errors import ApiError, Fail, Guarded, GuardRefused, Incomplete, NotFound, PolicyRefused, Unavailable, Usage
 from motel.cabins.guestchan import ssh_options
 from motel.cabins.provider import IMAGE_NAME_RE
 from motel.cabins.store import atomic_write
@@ -246,7 +247,13 @@ def _tail(data: bytes, limit=1500) -> str:
     return re.sub(r"[^\x20-\x7e\n]", "?", text).strip()
 
 
-def _read_script(path) -> bytes:
+def _read_script(path, *, strict=False) -> bytes:
+    if strict:
+        from motel.cabins.desk import check_root_file
+        try:
+            check_root_file(path, private=False)
+        except OSError:
+            raise Guarded("the recipe script is missing or inaccessible") from None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
@@ -254,11 +261,16 @@ def _read_script(path) -> bytes:
                     "motel tour bake --help") from None
     try:
         info = os.fstat(fd)
+        # Check the file we actually opened too, in case the path changed after lstat.
+        if strict and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise Guarded("the recipe script must be root-owned and not writable by others")
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SCRIPT_BYTES:
             raise Usage(f"the setup script must be a regular file of at most {MAX_SCRIPT_BYTES // 1024} KiB")
         data = os.read(fd, MAX_SCRIPT_BYTES + 1)
     finally:
         os.close(fd)
+    if len(data) > MAX_SCRIPT_BYTES:
+        raise Usage(f"the setup script must be at most {MAX_SCRIPT_BYTES // 1024} KiB")
     if not data.strip():
         raise Usage("the setup script is empty")
     return data
@@ -317,12 +329,14 @@ def _write_doc(controller, doc: dict) -> None:
     atomic_write(_records_path(controller), json.dumps({"schema": "motel/tour-images/v1", **doc}, sort_keys=True, indent=1))
 
 
-def _record_intent(controller, name, lease_id) -> None:
+def _record_intent(controller, name, lease_id, recipe=None) -> None:
     """Written BEFORE the snapshot is requested: if the provider creates the image but the answer never reaches us,
     this note is what still lets the host delete that image (by its labels) afterwards."""
     with controller.store.global_lock():
         doc = _load_doc(controller)
         doc["intents"][lease_id] = {"name": name, "recorded_at": iso(controller.clock())}
+        if recipe is not None:
+            doc["intents"][lease_id]["recipe"] = recipe
         _write_doc(controller, doc)
         controller.store.ledger("tour_image_intent", name=name, lease=lease_id)
 
@@ -331,9 +345,11 @@ def _settle_intent(controller, lease_id, image_id=None, name=None) -> None:
     """The snapshot call has answered (``image_id``: the image is recorded in the same write) or it is cleaned up."""
     with controller.store.global_lock():
         doc = _load_doc(controller)
-        doc["intents"].pop(lease_id, None)
+        intent = doc["intents"].pop(lease_id, {})
         if image_id is not None:
             doc["images"][str(image_id)] = {"name": name, "lease": lease_id, "recorded_at": iso(controller.clock())}
+            if "recipe" in intent:
+                doc["images"][str(image_id)]["recipe"] = intent["recipe"]
             controller.store.ledger("tour_image_created", image=image_id, lease=lease_id)
         _write_doc(controller, doc)
 
@@ -356,8 +372,71 @@ def _intent_matches(doc, labels) -> str | None:
 
 # --- public API -----------------------------------------------------------------------------------------------------
 
+def validate_recipe_name(name: str) -> None:
+    if not valid_recipe_name(name):
+        raise Usage("a recipe name is 1-24 lowercase letters, digits and hyphens, with no leading hyphen "
+                    "or all-digit names", "motel cabin bake --help")
+
+
+def _version_name(recipe, now, existing):
+    stamp = now.astimezone(UTC).strftime("-%Y%m%d-%H%M%S")
+    name = recipe + stamp
+    version = 1
+    while name in existing:
+        version += 1
+        suffix = f"{stamp}-{version}"
+        name = recipe[:40 - len(suffix)] + suffix
+    return name
+
+
+def _newest(row):
+    return row.get("created") or "", row["id"]
+
+
+def _prune(controller, recipe: BakeRecipe, result: dict) -> None:
+    """Only settled records count. A stale listing must never cost us the last good image."""
+    try:
+        records = _load_records(controller)
+        # Pages can overlap while other recipes are baking. Never count a retained id twice.
+        inventory = {item["id"]: item for item in controller.hz.list_images()
+                     if records.get(str(item["id"]), {}).get("recipe") == recipe.name}
+        rows = sorted(inventory.values(), key=_newest, reverse=True)
+    except Exception as exc:
+        result["prune_errors"] = [{"error": f"cannot list recipe images ({type(exc).__name__})"}]
+        return
+    keep = rows[:recipe.max_snapshots]
+    if not any(row["id"] == result["id"] and row.get("status") == "available" for row in keep):
+        result["prune_errors"] = [{"error": "new image not confirmed among the newest available snapshots"}]
+        return
+    for row in rows[recipe.max_snapshots:]:
+        try:
+            delete(controller, row["id"])
+        except Exception as exc:
+            result.setdefault("prune_errors", []).append({"id": row["id"], "error": type(exc).__name__})
+        else:
+            result["pruned"].append(row["id"])
+
+
+def bake_recipe(controller, recipe_name: str, *, strict=True, setup_timeout_s=SETUP_TIMEOUT_S, run=None,
+                keygen=ssh_keygen) -> dict:
+    """Refresh one configured image. Never rotate before bake has verified and released its cabin."""
+    validate_recipe_name(recipe_name)
+    if not controller.cfg.enabled:
+        raise PolicyRefused("cabins are disabled", "sudo motel-desk cabin doctor")
+    recipe = controller.cfg.recipes.get(recipe_name)
+    if recipe is None:
+        raise NotFound(f"no cabin bake recipe named {recipe_name}", "motel cabin doctor")
+    with controller.store.recipe_lock(recipe_name):
+        image = bake(controller, recipe.script, None, recipe=recipe.name, strict=strict,
+                     server_type=recipe.server_type, ttl=recipe.ttl, setup_timeout_s=setup_timeout_s,
+                     run=run, keygen=keygen)
+        result = dict(image, schema="motel/cabin-bake/v1", recipe=recipe.name, pruned=[])
+        _prune(controller, recipe, result)
+        return result
+
+
 def bake(controller, setup_script_path, name, *, server_type=None, ttl=DEFAULT_TTL, owner=BAKE_OWNER,
-         setup_timeout_s=SETUP_TIMEOUT_S, run=None, keygen=ssh_keygen) -> dict:
+         setup_timeout_s=SETUP_TIMEOUT_S, run=None, keygen=ssh_keygen, recipe=None, strict=True) -> dict:
     """Build the tour image ``name`` from a fresh cabin plus ``setup_script_path``. Returns a record::
 
         {"schema": "motel/tour-image/v1", "id": <image id>, "name": ..., "lease": ..., "cleanup": "released"}
@@ -366,19 +445,23 @@ def bake(controller, setup_script_path, name, *, server_type=None, ttl=DEFAULT_T
     ``run(argv, stdin_bytes, timeout) -> (rc, output)`` and exists for tests. Raises :class:`BakeError` (with
     ``.cleanup``) on failure and :class:`BakeRefused` when credential files were found.
     """
-    if not isinstance(name, str) or not IMAGE_NAME_RE.fullmatch(name):
+    if recipe is not None:
+        validate_recipe_name(recipe)
+    elif not isinstance(name, str) or not IMAGE_NAME_RE.fullmatch(name):
         raise Usage("an image name is 1-40 lowercase letters, digits and hyphens", "motel tour bake --help")
     if getattr(controller.cfg, "access", None) == "tailscale":
         raise PolicyRefused("tour images are not baked in tailscale mode (the cabin would hold a tailnet node key)",
                             "set cabins.access = \"ssh-allowlist\" to bake")
     if controller.hz is None:
         raise Fail("the cabin project token is not installed", "sudo motel-desk cabin doctor")
-    script = _read_script(setup_script_path)
+    script = _read_script(setup_script_path, strict=recipe is not None and strict)
     run = run or run_capped
-    for image in controller.hz.list_images():
-        if (image.get("labels") or {}).get("image-name") == name:
-            raise PolicyRefused(f"an image named {name} already exists (id {image.get('id')})",
-                                "motel tour image rm " + str(image.get("id")))
+    existing = {(i.get("labels") or {}).get("image-name"): i["id"] for i in controller.hz.list_images()}
+    if recipe is not None:
+        name = _version_name(recipe, controller.clock(), existing)
+    elif name in existing:
+        raise PolicyRefused(f"an image named {name} already exists (id {existing[name]})",
+                            "motel tour image rm " + str(existing[name]))
     scratch = tempfile.mkdtemp(prefix="motel-bake-")
     os.chmod(scratch, 0o700)
     created = None
@@ -388,15 +471,21 @@ def bake(controller, setup_script_path, name, *, server_type=None, ttl=DEFAULT_T
     try:
         private, public = keygen(scratch, "client_ed25519", "motel-bake")
         del private
-        view = controller.checkin(server_type=server_type, ttl=ttl, task=BAKE_TASK, owner=owner, client_key=public)
+        view = controller.checkin(server_type=server_type, ttl=ttl, task=BAKE_TASK, owner=owner, client_key=public,
+                                  fixed_ttl=recipe is not None)
         lease_id = view["lease_id"]
         key_path = os.path.join(scratch, "client_ed25519")
         argv = _ssh_argv(controller, view, key_path)
         rc, out = run(argv, script, setup_timeout_s)
         if rc != 0:
+            if recipe is not None:
+                raise BakeError(f"the recipe setup script failed (exit {rc})", "motel cabin doctor")
             raise BakeError(f"the setup script failed (exit {rc}): {_tail(out)}")
         rc, out = run(argv, finalize_script().encode(), FINALIZE_TIMEOUT_S)
         if rc == SCAN_EXIT:
+            if recipe is not None:
+                raise BakeRefused("credential files were found after cleanup; nothing was snapshotted",
+                                  "ask the operator to check the recipe script")
             paths = sorted({line[len("CREDENTIAL "):].strip() for line in out.decode("utf-8", "replace").splitlines()
                             if line.startswith("CREDENTIAL ")})[:50]
             err = BakeRefused("credential files were found after cleanup; nothing was snapshotted: "
@@ -404,11 +493,13 @@ def bake(controller, setup_script_path, name, *, server_type=None, ttl=DEFAULT_T
             err.paths = tuple(paths)
             raise err
         if rc != 0 or b"MOTEL_BAKE_CLEAN" not in out:
+            if recipe is not None:
+                raise BakeError(f"recipe cleanup failed (exit {rc})", "motel cabin doctor")
             raise BakeError(f"cleanup failed (exit {rc}): {_tail(out)}")
         rec = controller.store.load(lease_id)
         _wait(controller, POWER_OFF_TIMEOUT_S, lambda: controller.hz.server(rec, exposure=False).get("status") == "off",
               "the cabin to power off")
-        _record_intent(controller, name, lease_id)
+        _record_intent(controller, name, lease_id, recipe)
         intent_open = True
         created = controller.hz.create_image(rec, name=name)
         _settle_intent(controller, lease_id, created["id"], name)
@@ -529,6 +620,9 @@ def parse_image_spec(spec) -> tuple:
         return "id", int(spec)
     if isinstance(spec, str) and IMAGE_NAME_RE.fullmatch(spec) and not spec.isdigit():     # digits only is always an id
         return "name", spec
+    # A recipe (unlike a provider label) may end in a hyphen. The desk checks the local records.
+    if valid_recipe_name(spec):
+        return "name", spec
     raise Usage("an image is the name of a baked image (1-40 lowercase letters, digits and hyphens) or its numeric id",
                 "motel cabin images")
 
@@ -538,15 +632,19 @@ def user_images(controller) -> list:
     shape checked by ``controller.hz.list_images``) that this host also recorded when it baked them, and that are
     available. An image the provider shows with our labels but that has no record here is not offered.
 
-    ``[{id, name, created, image_size_gb, disk_size_gb}]``; nothing else about an image or its source cabin."""
+    ``[{id, name, created, image_size_gb, disk_size_gb}]``, plus the recipe name when present."""
     recorded = _load_records(controller)
     out = []
     for item in controller.hz.list_images():
         name = (item.get("labels") or {}).get("image-name")
         if str(item["id"]) not in recorded or item.get("status") != "available" or not isinstance(name, str):
             continue
-        out.append({"id": item["id"], "name": name, "created": item.get("created"),
-                    "image_size_gb": item.get("image_size"), "disk_size_gb": item.get("disk_size")})
+        row = {"id": item["id"], "name": name, "created": item.get("created"),
+               "image_size_gb": item.get("image_size"), "disk_size_gb": item.get("disk_size")}
+        record = recorded[str(item["id"])]
+        if "recipe" in record:
+            row["recipe"] = record["recipe"]
+        out.append(row)
     return sorted(out, key=lambda row: (row["name"], row["id"]))
 
 
@@ -557,7 +655,19 @@ def resolve_image(controller, spec) -> dict:
     image of this host: a system image such as the configured base image is never matched, because only labelled
     snapshots are listed."""
     kind, value = parse_image_spec(spec)
-    found = [row for row in user_images(controller) if row["id" if kind == "id" else "name"] == value]
+    if kind == "name" and value.endswith("-") and not any(
+            r.get("recipe") == value for r in _load_records(controller).values()):
+        raise Usage("an image name cannot end in a hyphen", "motel cabin images")
+    return select_image(user_images(controller), kind, value)
+
+
+def select_image(rows: list, kind: str, value: str | int) -> dict:
+    """Apply the same exact-name precedence and recipe ordering at the desk and for warm pool matches."""
+    found = [row for row in rows if row["id" if kind == "id" else "name"] == value]
+    if not found and kind == "name":
+        versions = [row for row in rows if row.get("recipe") == value]
+        if versions:
+            return max(versions, key=_newest)
     if not found:
         raise PolicyRefused(f"no baked image {value} is available on this host", "motel cabin images")
     if len(found) > 1:

@@ -71,11 +71,21 @@ def render(verb: str, doc: dict) -> str:
     if verb == "doctor":
         return "\n".join(f"{'ok  ' if c['ok'] else 'FAIL'} {c['check']}{': ' + c['detail'] if c['detail'] else ''}"
                          for c in doc["checks"])
+    if verb == "bake":
+        size = doc.get("image_size_gb")
+        size_text = f"{size:g} GB" if isinstance(size, (int, float)) else "size unknown"
+        lines = [f"baked {doc['name']} (id {doc['id']}, recipe {doc['recipe']}, {size_text})",
+                 "pruned: " + (", ".join(map(str, doc["pruned"])) or "none")]
+        for error in doc.get("prune_errors", []):
+            lines.append(f"warning: could not prune {error.get('id', 'snapshots')} ({error['error']}). "
+                         "Try: sudo motel-desk tour image ls")
+        return "\n".join(lines)
     if verb == "images":
         if not doc["images"]:
             return "no baked images on this host (an operator makes one with: sudo motel-desk tour bake NAME --script FILE)"
         return "\n".join(f"{i['name']:<40} id {i['id']:<12} {i.get('created') or '-'}"
                          + (f"  {i['image_size_gb']:g} GB" if isinstance(i.get("image_size_gb"), (int, float)) else "")
+                         + (f"  recipe {i['recipe']}" if "recipe" in i else "")
                          for i in doc["images"])
     if verb == "reap" and doc.get("note"):
         return doc["note"]

@@ -143,6 +143,10 @@ def run_doctor(paths: Paths, build, concierge_health=None) -> dict:
                                                                paths.real("/etc/motel/cabins-receipt.json")))
         if ctx.cfg.cabins_problem:
             check("cabins config valid", "fail", f"{ctx.cfg.cabins_problem} (rooms are unaffected; fix [cabins], then: sudo motel-desk cabin doctor)")
+        elif ctx.cfg.cabins and ctx.cfg.cabins.recipes:
+            from motel.cabins.desk import recipe_checks
+            for item in recipe_checks(paths, ctx.cfg.cabins):
+                check(item["check"], "ok" if item["ok"] else "fail", item["detail"])
         # the installer's rule, from the raw file: an invalid [tours] table must not also look like a sudoers mismatch
         raw_config = load_existing_config(paths.config_file)
         tours_on = tours_mode(raw_config, cabins=cabins_on,

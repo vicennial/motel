@@ -16,7 +16,7 @@ import os
 import re
 import secrets
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -458,7 +458,17 @@ def run_pooled(cli, args) -> int:
     lock: CabinLock | None = None
     pool_hit = False
 
-    for entry in store.load_entries(pool_name):
+    entries = store.load_entries(pool_name)
+    if spec.image and not spec.image.isdigit() and any(e.get("image_type") == "snapshot" for e in entries):
+        # A recipe can point at a different snapshot on every run. Compare the current id in both the
+        # pool index and the live offer. A cold checkin resolves the original argument again at the desk.
+        from motel.tours.bake import select_image
+        rc, doc = cli.desk_call(["images"])
+        if rc or not isinstance(doc.get("images"), list):
+            return cli.fail(rc, doc, want_json)
+        image = select_image(doc["images"], "name", spec.image)
+        spec = replace(spec, image=str(image["id"]))
+    for entry in entries:
         lease_id = entry.get("lease_id")
         if not lease_id or not LEASE_ID_RE.fullmatch(lease_id):
             continue

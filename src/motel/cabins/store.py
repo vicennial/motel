@@ -12,6 +12,7 @@ import stat
 import tempfile
 import time
 
+from motel.cabins.config import valid_recipe_name
 from motel.cabins.errors import Busy, Guarded, NotFound, Usage
 from motel.cabins.util import LEASE_ID_RE, iso, parse_iso, utcnow
 
@@ -105,6 +106,12 @@ class Store:
 
     def global_lock(self):
         return self._flock(os.path.join(self.root, ".lock"), True)
+
+    def recipe_lock(self, name: str):
+        """Serialize naming through rotation for one recipe without blocking cabin housekeeping."""
+        if not valid_recipe_name(name):
+            raise Usage("bad cabin recipe name", "motel cabin bake --help")
+        return self._flock(os.path.join(self.root, f".bake-{name}.lock"), False)
 
     def lease_lock(self, lease_id, blocking=False):
         if not LEASE_ID_RE.fullmatch(lease_id):

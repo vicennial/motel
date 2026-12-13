@@ -30,7 +30,7 @@ CLI = "/usr/local/bin/motel"
 USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "restore", "doctor")
 # Cabin verbs an ordinary user may run, pinned one per sudoers line (tests check this equals motel.cabins.desk.USER_VERBS).
 # `setup`, `reap` and `resolve` are operator verbs: root only.
-CABIN_USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images")
+CABIN_USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images", "bake")
 # Tour verbs an ordinary user may run (tests check this equals motel.tours.desk.USER_VERBS). `supervise`, `reap`, `bake`,
 # `image` and `own-login` are operator verbs: root only.
 TOUR_USER_VERBS = ("start", "ls", "status", "wait", "result", "fetch", "logs", "cancel")
@@ -71,7 +71,7 @@ def render_sudoers(users: list, desk: str = DESK, cabins=CABINS_OFF, tours=TOURS
         commands.append(f"{desk} {verb} *")
     if cabins:  # one line per verb, never `cabin *`: setup, reap and resolve stay root-only
         for verb in (CABIN_USER_VERBS if cabins is CABINS_ON else CABIN_CLEANUP_VERBS):
-            if verb not in ("checkin", "status", "extend", "checkout"):
+            if verb not in ("checkin", "status", "extend", "checkout", "bake"):
                 commands.append(f"{desk} cabin {verb}")
             commands.append(f"{desk} cabin {verb} *")
     if tours:  # one line per verb, never `tour *`: supervise, reap, bake, image and own-login stay root-only
