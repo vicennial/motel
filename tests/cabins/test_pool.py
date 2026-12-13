@@ -129,6 +129,9 @@ class PoolRunner:
         self.calls.append((argv, kw))
         if argv[:2] == ["/usr/bin/sudo", "-n"]:
             verb = argv[4]
+            if verb == "images":
+                images = [{"name": name, "id": iid} for name, iid in self.baked_images.items()]
+                return Proc(0, json.dumps({"ok": True, "images": images}).encode())
             if verb == "checkin":
                 if self.checkin_rc:
                     doc = self.checkin_doc or {"ok": False, "error": "no vacancy", "hint": "motel cabin ls"}

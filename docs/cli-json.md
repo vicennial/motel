@@ -108,11 +108,31 @@ one was used. With `--pool NAME`, the object also carries `pool` (the pool name)
 
 `cabin pool drain [NAME] --json` prints `{"schema": "motel/v1", "ok": true, "pool": ..., "drained": [...], "skipped": [...], "pruned": [...], "errors": [...]}` (`ok` is `false` and exit is `9` if any cabin stays `cleanup_pending`, or the desk error code if a checkout fails).
 
-`cabin images --json` lists the images this host's operator baked, which the desk accepts for `--image`:
+`cabin bake build --json` returns the new image and the ids of older snapshots it removed.
+
+```json
+{"schema": "motel/cabin-bake/v1", "id": 4712, "name": "build-20261108-123000", "recipe": "build",
+ "lease": "bake-0123456789ab", "created": "2026-11-08T12:35:00Z", "image_size_gb": 1.5,
+ "disk_size_gb": 40, "pruned": [4709]}
+```
+
+The installer grants `cabin bake RECIPE --json` and its plain form separately for each configured recipe.
+The desk checks the script and every ancestor for root ownership, symlinks and group or other write access.
+A bake during the recipe's `min_interval` (default `5m`, range `0s` to `24h`) exits 3 with the remaining
+cooldown in `error`.
+
+`pruned` is empty if nothing was removed. A successful bake with incomplete rotation still exits 0 and adds
+`prune_errors`, a list of objects with `error` and, for individual deletions, `id`. This includes snapshots kept because an unreleased cabin uses them. Report these to the operator.
+The new snapshot remains available. A failed bake returns the usual error object and never rotates old snapshots.
+
+`cabin images --json` lists the images this host accepts for `--image`. Only recipe snapshots include `recipe`.
+An exact name or id takes precedence over the newest available version of a recipe.
 
 ```json
 {"schema": "motel/v1", "ok": true,
- "images": [{"id": 4711, "name": "omnigent", "created": "2026-11-08T12:30:00Z", "image_size_gb": 1.5, "disk_size_gb": 40}]}
+ "images": [{"id": 4712, "name": "build-20261108-123000", "recipe": "build", "created": "2026-11-08T12:35:00Z",
+             "image_size_gb": 1.5, "disk_size_gb": 40},
+            {"id": 4711, "name": "omnigent", "created": "2026-11-08T12:30:00Z", "image_size_gb": 1.5, "disk_size_gb": 40}]}
 ```
 
 `images` is an empty list when nothing was baked. `image_size_gb` and `disk_size_gb` can be `null`. A front desk that predates

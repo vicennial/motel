@@ -4,7 +4,7 @@ Called through the core's narrow sudo rule, by the housekeeping timer and by the
 the arguments AFTER the word ``cabin``. Nothing here reads the environment: paths, endpoints and credentials
 are fixed. Tests call :func:`run` with explicit paths, fakes and a caller.
 
-Verbs the sudoers rule may allow without a password: ``USER_VERBS``. ``OPERATOR_VERBS`` need root.
+Sudoers grants ``USER_VERBS`` by verb and ``bake`` by configured recipe. ``OPERATOR_VERBS`` need root.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import json
 import os
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from motel.cabins import setup as setup_mod
 from motel.cabins.config import (
@@ -84,9 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task", required=True)
     p.add_argument("--client-key", required=True)
     p.add_argument("--disk", default=None)
-    p.add_argument("--image", default=None, help="a baked image of this host, by name or numeric id")
+    p.add_argument("--image", default=None, help="a baked image of this host, by name, recipe or numeric id")
     sub.add_parser("ls", parents=[common], allow_abbrev=False)
     sub.add_parser("images", parents=[common], allow_abbrev=False)
+    p = sub.add_parser("bake", parents=[common], allow_abbrev=False)
+    p.add_argument("recipe")
     p = sub.add_parser("status", parents=[common], allow_abbrev=False)
     p.add_argument("cabin")
     p = sub.add_parser("extend", parents=[common], allow_abbrev=False)
@@ -255,6 +257,20 @@ def owner_label(caller: Caller) -> str:
     return caller.name if OWNER_RE.fullmatch(caller.name) else f"uid-{caller.uid}"
 
 
+def recipe_checks(paths: CabinPaths, cfg: CabinConfig) -> list:
+    """Use the same file checks as a bake, without running anything or contacting the provider."""
+    from motel.tours.bake import _read_script
+    checks = []
+    for recipe in cfg.recipes.values():
+        detail = ""
+        try:
+            _read_script(paths.real(recipe.script), strict=paths.strict)
+        except (OSError, Fail) as exc:
+            detail = getattr(exc, "message", type(exc).__name__)
+        checks.append({"check": f"cabin recipe {recipe.name} script", "ok": not detail, "detail": detail})
+    return checks
+
+
 def local_checks(paths: CabinPaths, cfg: CabinConfig) -> list:
     checks = []
 
@@ -281,13 +297,16 @@ def local_checks(paths: CabinPaths, cfg: CabinConfig) -> list:
     from importlib import resources
     for name in ("cloud-init.yaml", "guest_agent.py"):
         check(f"cabin bootstrap file {name}", resources.files("motel.cabins").joinpath(name).is_file())
-    return checks
+    return checks + recipe_checks(paths, cfg)
 
 
 # --------------------------------------------------------------------------- dispatch
 def execute(args, *, paths: CabinPaths, caller: Caller, groups_fn=groups_of, token_reader=None, secret_reader=None,
             token_file_uid: int = 0, **wiring) -> dict:
     verb = args.verb
+    if verb == "bake":
+        from motel.tours import bake
+        bake.validate_recipe_name(args.recipe)
     if verb == "checkin" and args.image is not None:
         from motel.tours import bake
         bake.parse_image_spec(args.image)       # the syntax is checked before anything else is read or asked of the cloud
@@ -317,12 +336,19 @@ def execute(args, *, paths: CabinPaths, caller: Caller, groups_fn=groups_of, tok
     # The verbs that only look at or end a cabin read the lenient, read-only cleanup config, so they keep working
     # while `enabled = false` or while an unrelated [cabins] key is broken: a running server must stay reachable.
     cleanup_verbs = ("reap", "checkout", "resolve", "ls", "status")
-    ctl = build_controller(paths, caller, require_enabled=verb not in ("doctor", *cleanup_verbs),
+    ctl = build_controller(paths, caller, require_enabled=verb not in ("doctor", "bake", *cleanup_verbs),
                            cleanup_only=verb in cleanup_verbs, **wiring)
     if verb not in OPERATOR_VERBS and not is_allowed(ctl.cfg, caller, groups_fn):
         raise PolicyRefused(f"{caller.name} is not in allow_users", "sudo motel-desk cabin doctor")
     if verb == "doctor":
         return ctl.doctor(local_checks(paths, ctl.cfg))
+    if verb == "bake":
+        # The approved caller may trigger the bake, but only root owns its temporary cabin.
+        ctl.uid = 0
+        if not paths.strict:
+            ctl.cfg = replace(ctl.cfg, recipes={name: replace(r, script=paths.real(r.script))
+                                                for name, r in ctl.cfg.recipes.items()})
+        return bake.bake_recipe(ctl, args.recipe, strict=paths.strict, keygen=ctl.keygen)
     if verb == "reap":
         return ctl.reap(args.apply)
     if verb == "resolve":

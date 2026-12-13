@@ -11,6 +11,7 @@ the cloud token and never passes raw paths or provider IDs to the desk.
     motel cabin pool drain [NAME] [--json]
     motel cabin checkin [--type T] [--for D] [--task NAME] [--disk SIZE] [--image NAME] [--json]
     motel cabin images [--json]
+    motel cabin bake RECIPE [--json]
     motel cabin ls | status ID | extend ID --for D | checkout ID | doctor | ssh ID [-- CMD...]
 """
 
@@ -73,6 +74,7 @@ examples:
   motel cabin run --keep -- ./build.sh    keep the cabin afterwards; open it with: motel cabin ssh ID
   motel cabin checkin --for 2h            take a cabin and print its id (it expires after 2h)
   motel cabin images                      list the images your operator baked; start one with --image NAME
+  motel cabin bake build                  refresh the operator's build recipe
   motel cabin ls                          list your cabins
   motel cabin pool ls                     list your warm cabin pools
   motel cabin pool drain                  check out idle cabins from your pools
@@ -100,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--task", default=None, help="short name for the cabin id")
     launch.add_argument("--disk", default=None, help="extra volume with the cabin's lifecycle, e.g. 200G")
     launch.add_argument("--image", default=None, metavar="NAME",
-                        help="start from an image the operator baked on this host (a name or id from `motel cabin images`)")
+                        help="start from a baked image by name, recipe or id from `motel cabin images`")
     parser = CabinParser(prog="motel cabin", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
                          description=HELP_DESCRIPTION, epilog=HELP_EXAMPLES)
     sub = parser.add_subparsers(dest="verb", required=True, parser_class=CabinParser, metavar="VERB")
@@ -126,6 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help="list your active cabins (--all includes released history)")
     p_ls.add_argument("--all", action="store_true", help="include released cabins from history")
     sub.add_parser("images", parents=[common], allow_abbrev=False, help="list the baked images you can start a cabin from")
+    p = sub.add_parser("bake", parents=[common], allow_abbrev=False, help="refresh an operator-approved image recipe")
+    p.add_argument("recipe")
     sub.add_parser("doctor", parents=[common], allow_abbrev=False, help="check the cabin setup (your cabins only)")
     p = sub.add_parser("status", parents=[common], allow_abbrev=False, help="show one cabin")
     p.add_argument("cabin")
@@ -582,9 +586,13 @@ class Cli:
 
     def simple(self, verb, args, want_json) -> int:
         argv = {"ls": ["ls"], "doctor": ["doctor"], "status": ["status", getattr(args, "cabin", "")],
+                "bake": ["bake", getattr(args, "recipe", "")],
                 "extend": ["extend", getattr(args, "cabin", ""), "--for", getattr(args, "ttl", "")],
                 "checkout": ["checkout", getattr(args, "cabin", "")]}[verb]
-        if verb not in ("ls", "doctor"):
+        if verb == "bake":
+            from motel.tours.bake import validate_recipe_name
+            validate_recipe_name(args.recipe)
+        elif verb not in ("ls", "doctor"):
             self.cabin_dir(args.cabin)
         if verb == "extend":
             parse_duration(args.ttl, what="--for")

@@ -81,8 +81,16 @@ motel cabin run -- make test          # fresh server: sync the worktree, run, st
 motel cabin run --pool ci -- pytest   # opt-in per-user warm pool: reuse your matching idle cabin within its paid hour
 motel cabin pool ls | drain           # inspect or check out idle cabins in your warm pools
 motel cabin checkin --for 2h          # or take one and use it for several steps
+motel cabin images --json             # list available image names, ids and recipes
+motel cabin bake build --json         # refresh the operator-approved build recipe
+motel cabin run --image build -- make test
 motel cabin ls | status | ssh | extend | checkout
 ```
+
+Refresh a shared image only when requested. `cabin bake` accepts a recipe name and no script path or type override.
+It uses a paid cabin and rotates older snapshots of that recipe only after success. Report any `prune_errors` to
+the operator even on exit 0. For `--image`, an exact name or id wins. A recipe selects its newest available version,
+including on pooled runs. Use an id to pin a specific version.
 
 Default `cabin run` and `tours` always start a fresh server per job. `--pool NAME` is opt-in, strictly same-owner VM
 reuse: `~/work` is synced with `rsync --delete` between runs, but system state outside `~/work` persists until the idle

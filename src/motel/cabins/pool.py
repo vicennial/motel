@@ -16,7 +16,7 @@ import os
 import re
 import secrets
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -27,10 +27,11 @@ from motel.cabins.errors import (
     EXIT_NOT_FOUND,
     EXIT_OK,
     ConfigError,
+    Fail,
     Prerequisite,
     Usage,
 )
-from motel.cabins.util import LEASE_ID_RE, SCHEMA, iso, parse_duration, parse_iso, parse_size_gb, utcnow
+from motel.cabins.util import LEASE_ID_RE, SCHEMA, is_pos_int, iso, parse_duration, parse_iso, parse_size_gb, utcnow
 
 POOL_SCHEMA = "motel-pool/v1"
 POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -458,11 +459,34 @@ def run_pooled(cli, args) -> int:
     lock: CabinLock | None = None
     pool_hit = False
 
-    for entry in store.load_entries(pool_name):
+    entries = store.load_entries(pool_name)
+    match_spec = spec
+    match_name = None
+    if spec.image and not spec.image.isdigit() and any(e.get("image_type") == "snapshot" for e in entries):
+        from motel.tours.bake import select_image
+        try:
+            rc, doc = cli.desk_call(["images"])
+        except (Fail, OSError):
+            rc, doc = EXIT_ERROR, None
+        rows = doc.get("images") if not rc and isinstance(doc, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) and is_pos_int(row.get("id"))
+                                                 and isinstance(row.get("name"), str) for row in rows):
+            entries = []  # Inventory unavailable. Let cold checkin resolve the original request.
+        else:
+            # Unknown or ambiguous names are policy errors handled by the CLI's Fail handler.
+            image = select_image(rows, "name", spec.image)
+            match_image_id = str(image["id"])
+            match_spec = replace(spec, image=match_image_id)
+            match_name = image["name"]
+    for entry in entries:
         lease_id = entry.get("lease_id")
         if not lease_id or not LEASE_ID_RE.fullmatch(lease_id):
             continue
-        if not matches_entry(spec, entry):
+        # Older indexes stored only the name. Always verify the id against the live offer.
+        entry_spec = match_spec
+        if match_name and entry.get("image_id") is None and entry.get("image_name") in (spec.image, match_name):
+            entry_spec = replace(spec, image=entry["image_name"])
+        if not matches_entry(entry_spec, entry):
             continue
         candidate_lock = store.try_lock_cabin(pool_name, lease_id)
         if candidate_lock is None:
@@ -485,7 +509,7 @@ def run_pooled(cli, args) -> int:
             else:
                 candidate_lock.release()
             continue
-        if not matches_view(spec, view, entry=entry):
+        if not matches_view(match_spec, view, entry=entry):
             candidate_lock.release()
             continue
         selected_view = view

@@ -41,6 +41,37 @@ dir = "/var/lib/motel/local"
 Durations are `<number>m|h|d`. Sizes in the CLI are `200G`, `1T` (1024 GB) or a plain number of GB.
 `[cabins]` is the cabin table (cabins run on Hetzner Cloud whatever `host.provider` is; see [cabins.md](cabins.md)). `[provider]` holds the few options a cloud understands: `block_type` (vultr), `sku` and `client_id` (azure). Unknown keys are errors.
 
+### Cabin bake recipes
+
+Add one table per approved [cabin bake](cabins.md#refresh-an-image-from-a-recipe). Keep the config, script and
+their parent directories under root control. Use `access = "ssh-allowlist"`. Tailscale rejects the recipes table.
+After adding, renaming or removing recipes, rerun `sudo motel install` to update the exact sudoers commands
+for each recipe name, with and without `--json`. Run `motel doctor` and `motel cabin doctor` after edits.
+
+```toml
+[cabins.recipes.build]
+script = "/etc/motel/recipes/build.sh"
+server_type = "cpx32"
+max_snapshots = 2
+min_interval = "5m"
+ttl = "1h"
+```
+
+Use 1–24 lowercase letters, digits or hyphens for the name. Start with a letter or digit and avoid all-digit names.
+Only `script` is required. Unknown keys are errors.
+
+| Key | Rule |
+|---|---|
+| `script` | Normalised absolute path to a nonempty regular file of at most 256 KiB. Use a root-owned file, mode `0644` or `0600`. Root must own every directory from `/` down. No component may be a symlink or writable by group or others. The guest runs it with Bash. |
+| `server_type` | One of `cabins.types`. Defaults to the first allowed type. |
+| `max_snapshots` | Keep 1–10 snapshots per recipe after successful refreshes. Defaults to 2. |
+| `min_interval` | Wait after the latest recorded snapshot of this recipe. Defaults to `5m`. Use `0s` to disable or set up to `24h`. |
+| `ttl` | Bake cabin lifetime from `15m` to `4h`. Defaults to `1h`. Snapshots remain billable until deleted. |
+
+Cabins must be enabled for a bake. Disabling cabins or mistyping a recipe does not block checkout or housekeeping.
+
+### Tours
+
 `[tours]` holds the ceilings for [tours](tours.md) and is off until `enabled = true`; its keys are validated by the
 concierge's parser ([concierge.md](concierge.md)) plus `[tours.own_login]`:
 

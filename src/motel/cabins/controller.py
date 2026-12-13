@@ -337,8 +337,9 @@ class Controller:
 
     # -- checkin
     def checkin(self, server_type=None, ttl=None, task=None, owner=None, client_key=None, disk_gb=None, *,
-                image=None, userdata_extras=None, on_boot=None, abort=None):
+                image=None, userdata_extras=None, on_boot=None, abort=None, fixed_ttl=False):
         """``image``: a baked tour snapshot (id or name) instead of the configured system image.
+        ``fixed_ttl``: prevent later extensions of a temporary cabin with an operator-defined deadline.
         ``userdata_extras``: opaque extra cloud-init material for a tour guest (see ``motel.tours``); handed to
         ``render_user_data`` unchanged.
         ``on_boot(info)``: called after every poll of the bootstrap wait with a small dict of what the controller last saw
@@ -364,7 +365,7 @@ class Controller:
         self.store.cache_drop()
         tailnet_check = self.require_ready()
         offer = self.offer(server_type, ttl, disk_gb, image)
-        rec = self._intent(task, owner, ttl, offer, client_key, tailnet_check, disk_gb)
+        rec = self._intent(task, owner, ttl, offer, client_key, tailnet_check, disk_gb, fixed_ttl=fixed_ttl)
         with self.store.lease_lock(rec["lease_id"], blocking=True):
             rec = self.store.load(rec["lease_id"])
             if rec.get("state") != "intent":
@@ -386,7 +387,7 @@ class Controller:
                                "motel cabin ls") from None
                 raise
 
-    def _intent(self, task, owner, ttl, offer, client_key, tailnet_check, disk_gb):
+    def _intent(self, task, owner, ttl, offer, client_key, tailnet_check, disk_gb, *, fixed_ttl=False):
         now = self.clock()
         with self.store.global_lock():
             why = self.credential_check() if self.credential_check else None
@@ -413,7 +414,7 @@ class Controller:
                    "host_id": self.host_id, "name": "motel-" + lease_id,
                    "server_id": None, "firewall_id": None, "volume_id": None, "task": task, "owner": owner,
                    "caller_uid": self.uid, "state": "intent", "created_at": iso(now),
-                   "expires_at": iso(now + ttl), "lifetime_ends_at": iso(now + self.cfg.max_lifetime),
+                   "expires_at": iso(now + ttl), "lifetime_ends_at": iso(now + (ttl if fixed_ttl else self.cfg.max_lifetime)),
                    "bootstrap_deadline_at": iso(now + BOOTSTRAP_DEADLINE), "offer": offer,
                    "access": {"mode": self.mode, "sources": self.sources() if self.mode == "ssh-allowlist" else [],
                               "address": None},

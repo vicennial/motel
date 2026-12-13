@@ -170,7 +170,8 @@ a user or group per lease and was judged not worth the complexity for this first
 | `motel cabin pool ls [NAME] [--json]` | list your pooled cabins with live state, busy/idle lock status, type, image, `paid_until` and `release_window`, pruning released entries |
 | `motel cabin pool drain [NAME] [--json]` | check out every idle (unlocked) cabin in the named pool (or all pools), skipping busy locked cabins with a note |
 | `motel cabin checkin [--type T] [--for D] [--task N] [--disk SIZE] [--image NAME] [--json]` | take a cabin; prints its id |
-| `motel cabin images [--json]` | the baked images you can start a cabin from: name, id, created, size |
+| `motel cabin images [--json]` | list available images with name, id, creation time, size and recipe when present |
+| `motel cabin bake RECIPE [--json]` | run an operator-approved recipe on a fresh cabin, then rotate its snapshots |
 | `motel cabin ls [--json]` / `status ID [--json]` | your cabins; provider inventory status |
 | `motel cabin doctor [--json]` | the setup checks, for your own cabins (root sees all); a failing check exits 8 |
 | `motel cabin ssh ID [-- CMD...]` | open a shell, or run `CMD` |
@@ -216,24 +217,55 @@ motel cabin pool drain ci                           # check out idle cabins now 
 A bare cabin is a stock Ubuntu server. An operator can bake an image once (a snapshot with software already installed,
 made with `sudo motel-desk tour bake NAME --script setup.sh`, see [Tours](tours.md#operator-setup)), and a cabin can then
 start from it: `motel cabin checkin --image NAME` or `motel cabin run --image NAME -- CMD`. `motel cabin images` lists the
-names. `--image` takes a name or the numeric id from that list.
+names. `--image` takes an image name, numeric id or recipe name from that list.
 
 - **Who may use an image.** Any user who may use cabins (`allow_users`) may start from any image baked on this host. There is
   no list per user. The operator chose the script, and the bake refuses to snapshot a server that holds known credential
   files, but the scan is best effort: put nothing private in an image.
 - **What the desk accepts.** The desk checks the argument itself and does not trust the client. It must be a plain name (1 to 40
-  lowercase letters, digits and hyphens) or digits only, and it must match exactly one image that this host baked: a snapshot with this
-  host's motel labels, recorded in the host's own image list and available. It never selects another snapshot, a
-  system image or an image of another host in the cloud project. An unknown or ambiguous name is refused (exit 3; for two images
-  with the same name, use the id).
+  lowercase letters, digits and hyphens) or a numeric id. Only available snapshots with this host's motel labels and a local
+  creation record qualify. An exact image name takes precedence. If none matches, a recipe selects its newest available
+  snapshot by creation time, breaking ties by highest id. Unknown or ambiguous names fail with exit 3. Use the id to
+  select a specific version. A warm pool checks the current snapshot id before reuse. An older cabin stays in the pool
+  until drained or reaped.
 - **Receipt.** The receipt and `--json` show the image name (`receipt.image`, `offer.image_name`) when a baked image was used,
   and nothing when the stock image was.
-- **Upgrading.** `motel cabin images` needs one new line in the sudoers rule. After upgrading the `motel` package, the
-  operator runs `sudo uvx --from motel motel install --upgrade` to install the new desk and rule. Until then `--image` and
-  `images` fail with a message that says so, and no cabin is started. `motel doctor` reports a rule that differs.
+- **Upgrading.** After upgrading the `motel` package, run `sudo uvx --from motel motel install --upgrade` to install the
+  desk and the sudoers rules for `images` and `bake`. `motel doctor` reports a stale rule.
 - **Cost.** A snapshot is billed by the cloud for its size and the time it exists. Delete it with
   `sudo motel-desk tour image rm ID` when you no longer need it. Software in an image does not update itself: bake again to
   change it.
+
+### Refresh an image from a recipe
+
+The operator installs a [recipe](configuration.md#cabin-bake-recipes) and its setup script. Any user in
+`host.allow_users` can then refresh that shared image without a password. Root must own the script and every directory from `/` to it.
+Remove group and other write permissions and avoid symlinks throughout the path. Rerun `sudo motel install`
+after recipe names change. Sudoers grants only the exact recipe commands with and without `--json`.
+With no recipes, the installer grants no bake command.
+
+```bash
+motel cabin doctor
+motel cabin bake build
+motel cabin images
+motel cabin run --pool ci --image build -- make test
+```
+
+Each bake uses a fresh root-owned stock cabin under the usual type, price, lifetime and concurrency limits. It runs the
+script as root **inside the cabin**, cleans and scans the guest, powers it off, takes a snapshot and checks out.
+Use `ssh-allowlist` access. Baking is refused in Tailscale mode. Keep secrets out of the script and the image.
+Only one bake per recipe can run at a time. The setup timeout is at most 30 minutes and leaves five minutes
+of the configured lifetime for cleanup. The default `min_interval` is `5m` after the latest recorded snapshot
+of that recipe. Set it from `0s` (disabled) to `24h`.
+
+Names use UTC, for example `build-20261108-123000`. Same-second collisions add `-2`, `-3` and so on, shortening
+the recipe prefix if needed to fit 40 characters. The full recipe name stays in the host's record.
+Only a successful bake with an available snapshot triggers deletion of older versions beyond `max_snapshots`.
+Rotation skips snapshots referenced by unreleased cabins and reports them in `prune_errors`.
+Manual images and other recipes are untouched. Failed deletions can leave extra billable snapshots. Check
+`prune_errors` in the [JSON result](cli-json.md#cabins-motel-cabin---json) or the warning in human output.
+The next successful bake retries rotation. Operators can inspect and remove leftovers with
+`sudo motel-desk tour image ls` and `sudo motel-desk tour image rm ID`. Removing a recipe does not delete its images.
 
 `run` first checks the cap against the live provider price, so it can refuse with exit 3 before creating
 anything. The sync honours `.gitignore`, so ignored secrets such as `.env` files are not copied. Untracked
