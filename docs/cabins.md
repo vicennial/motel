@@ -239,7 +239,10 @@ names. `--image` takes an image name, numeric id or recipe name from that list.
 ### Refresh an image from a recipe
 
 The operator installs a [recipe](configuration.md#cabin-bake-recipes) and its setup script. Any user in
-`host.allow_users` can then refresh that shared image without a password. The only input is the recipe name.
+`host.allow_users` can then refresh that shared image without a password. Root must own the script and every directory from `/` to it.
+Remove group and other write permissions and avoid symlinks throughout the path. Rerun `sudo motel install`
+after recipe names change. Sudoers grants only the exact recipe commands with and without `--json`.
+With no recipes, the installer grants no bake command.
 
 ```bash
 motel cabin doctor
@@ -248,14 +251,17 @@ motel cabin images
 motel cabin run --pool ci --image build -- make test
 ```
 
-Each bake uses a fresh stock cabin under the usual type, price, lifetime and concurrency limits. It runs the
+Each bake uses a fresh root-owned stock cabin under the usual type, price, lifetime and concurrency limits. It runs the
 script as root **inside the cabin**, cleans and scans the guest, powers it off, takes a snapshot and checks out.
 Use `ssh-allowlist` access. Baking is refused in Tailscale mode. Keep secrets out of the script and the image.
-Only one bake per recipe can run at a time.
+Only one bake per recipe can run at a time. The setup timeout is at most 30 minutes and leaves five minutes
+of the configured lifetime for cleanup. The default `min_interval` is `5m` after the latest recorded snapshot
+of that recipe. Set it from `0s` (disabled) to `24h`.
 
 Names use UTC, for example `build-20261108-123000`. Same-second collisions add `-2`, `-3` and so on, shortening
 the recipe prefix if needed to fit 40 characters. The full recipe name stays in the host's record.
 Only a successful bake with an available snapshot triggers deletion of older versions beyond `max_snapshots`.
+Rotation skips snapshots referenced by unreleased cabins and reports them in `prune_errors`.
 Manual images and other recipes are untouched. Failed deletions can leave extra billable snapshots. Check
 `prune_errors` in the [JSON result](cli-json.md#cabins-motel-cabin---json) or the warning in human output.
 The next successful bake retries rotation. Operators can inspect and remove leftovers with

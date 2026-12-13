@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tomllib
 
+from motel.cabins.config import valid_recipe_name
 from motel.errors import INSTALL_CMD, INSTALL_HINT, MotelError, SystemFault, Usage, install_hint
 from motel.providers import registry
 from motel.tours.install import TOURS_SERVICE, TOURS_TIMER, install_tours, install_tours_housekeeping
@@ -30,7 +31,7 @@ CLI = "/usr/local/bin/motel"
 USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "restore", "doctor")
 # Cabin verbs an ordinary user may run, pinned one per sudoers line (tests check this equals motel.cabins.desk.USER_VERBS).
 # `setup`, `reap` and `resolve` are operator verbs: root only.
-CABIN_USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images", "bake")
+CABIN_USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images")
 # Tour verbs an ordinary user may run (tests check this equals motel.tours.desk.USER_VERBS). `supervise`, `reap`, `bake`,
 # `image` and `own-login` are operator verbs: root only.
 TOUR_USER_VERBS = ("start", "ls", "status", "wait", "result", "fetch", "logs", "cancel")
@@ -61,7 +62,8 @@ def validate_users(users: list) -> list:
     return list(users)
 
 
-def render_sudoers(users: list, desk: str = DESK, cabins=CABINS_OFF, tours=TOURS_OFF) -> str:
+def render_sudoers(users: list, desk: str = DESK, cabins=CABINS_OFF, tours=TOURS_OFF,
+                   cabin_recipes=()) -> str:
     users = validate_users(users)
     who = ",".join("%" + u[1:] if u.startswith("@") else u for u in users)
     commands = []
@@ -71,9 +73,14 @@ def render_sudoers(users: list, desk: str = DESK, cabins=CABINS_OFF, tours=TOURS
         commands.append(f"{desk} {verb} *")
     if cabins:  # one line per verb, never `cabin *`: setup, reap and resolve stay root-only
         for verb in (CABIN_USER_VERBS if cabins is CABINS_ON else CABIN_CLEANUP_VERBS):
-            if verb not in ("checkin", "status", "extend", "checkout", "bake"):
+            if verb not in ("checkin", "status", "extend", "checkout"):
                 commands.append(f"{desk} cabin {verb}")
             commands.append(f"{desk} cabin {verb} *")
+    if cabins is CABINS_ON:
+        for name in sorted(cabin_recipes):
+            if not valid_recipe_name(name):
+                raise Usage("invalid cabin recipe name", INSTALL_HINT)
+            commands.extend((f"{desk} cabin bake {name}", f"{desk} cabin bake {name} --json"))
     if tours:  # one line per verb, never `tour *`: supervise, reap, bake, image and own-login stay root-only
         for verb in (TOUR_USER_VERBS if tours is TOURS_ON else TOUR_CLEANUP_VERBS):
             if verb not in ("start", "status", "wait", "result", "fetch", "logs", "cancel"):
@@ -181,6 +188,15 @@ def cabin_state_exists(state_dir: str, receipt: str) -> bool:
         return False
     except OSError:
         return True
+
+
+def cabin_recipes_from_data(config: dict | None) -> tuple:
+    """Keep broken config out of sudoers without blocking cleanup installation."""
+    cabins = (config or {}).get("cabins")
+    recipes = cabins.get("recipes") if isinstance(cabins, dict) else None
+    if not isinstance(recipes, dict):
+        return ()
+    return tuple(name for name in recipes if valid_recipe_name(name))
 
 
 def cabin_mode(config: dict | None, *, state_exists: bool = False, wanted: bool = False):
@@ -609,7 +625,7 @@ def install(prefix: str, src_dir: str, *, users: list | None, provider: str | No
                 + "; ".join(odd[:2]) + "); install from root's own uv (a root-owned uv in /usr/local/bin) or a root-owned clone")
     if inst.real and not dry_run:
         check_system_python(log)
-    sudoers = render_sudoers(users, cabins=mode, tours=tmode)
+    sudoers = render_sudoers(users, cabins=mode, tours=tmode, cabin_recipes=cabin_recipes_from_data(config))
     inst.check_sudoers(sudoers, visudo)
     # Root runs this code through sudo, so nobody else may be able to write it or any directory above it.
     inst.mkdir(LIB, 0o755)  # root:root 0755, set explicitly rather than inherited from a umask

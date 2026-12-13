@@ -46,6 +46,7 @@ class SudoersTest(unittest.TestCase):
     def test_each_user_cabin_verb_is_pinned_on_its_own_line(self):
         commands = self.lines(installer.render_sudoers(["alice"], cabins=True))
         desk = installer.DESK
+        self.assertFalse(any("cabin bake" in c for c in commands))
         for verb in cabin_desk.USER_VERBS:
             self.assertIn(f"{desk} cabin {verb} *", commands)
         self.assertEqual(sorted(c for c in commands if " cabin " in c and not c.endswith("*")),
@@ -62,7 +63,7 @@ class SudoersTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("visudo", path="/usr/sbin:/usr/bin"), "visudo not installed")
     def test_visudo_accepts_the_rule(self):
         with tempfile.NamedTemporaryFile("w", suffix=".sudoers") as handle:
-            handle.write(installer.render_sudoers(["alice", "@agents"], cabins=True))
+            handle.write(installer.render_sudoers(["alice", "@agents"], cabins=True, cabin_recipes=("build",)))
             handle.flush()
             proc = subprocess.run([shutil.which("visudo", path="/usr/sbin:/usr/bin"), "-cqf", handle.name], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -149,6 +150,14 @@ class InstallTest(unittest.TestCase):
         self.install("--no-visudo")
         self.assertTrue((self.prefix / "var/lib/motel-cabin/keys").is_dir())
         self.assertIn("cabin doctor", (self.prefix / "etc/sudoers.d/motel").read_text())
+
+    def test_install_pins_only_configured_recipes(self):
+        self.install("--users", "alice", "--cabins", "--no-visudo")
+        config = self.prefix / "etc/motel/motel.toml"
+        config.write_text(config.read_text() + '\n[cabins.recipes.build]\nscript = "/etc/motel/build.sh"\n')
+        self.assertEqual(self.install("--no-visudo")[0], 0)
+        rule = (self.prefix / "etc/sudoers.d/motel").read_text()
+        self.assertEqual(rule, installer.render_sudoers(["alice"], cabins=True, cabin_recipes=("build",)))
 
     def test_every_cloud_is_a_provider_choice(self):
         for name in registry.provider_names():

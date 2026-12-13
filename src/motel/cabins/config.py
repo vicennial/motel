@@ -25,7 +25,7 @@ ACCESS_MODES = ("ssh-allowlist", "tailscale")
 TAG_RE = re.compile(r"^tag:[a-z0-9][a-z0-9-]{0,60}$")
 TS_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
-RECIPE_KEYS = {"script", "server_type", "max_snapshots", "ttl"}
+RECIPE_KEYS = {"script", "server_type", "max_snapshots", "ttl", "min_interval"}
 DEFAULT_DNS = ("185.12.64.1", "185.12.64.2")
 MAX_TTL_PER_CALL = timedelta(hours=24)
 MIN_IDLE = timedelta(minutes=30)          # idle may be made longer, never shorter
@@ -92,6 +92,7 @@ class BakeRecipe:
     server_type: str | None
     max_snapshots: int
     ttl: timedelta
+    min_interval: timedelta = timedelta(minutes=5)
 
 
 def valid_recipe_name(name: str) -> bool:
@@ -215,6 +216,8 @@ def parse_section(data: dict, *, allow_users=(), source: str = "<dict>") -> Cabi
     if not all(isinstance(p, str) and PACKAGE_RE.fullmatch(p) for p in packages):
         problems.append("cabins.guest_packages must be package names")
 
+    if access == "tailscale" and "recipes" in data:
+        problems.append("cabins.recipes requires ssh-allowlist access")
     recipes = {}
     for name, table in get(data, "recipes", dict, {}, "cabins").items():
         where = f"cabins.recipes.{name}"
@@ -242,7 +245,14 @@ def parse_section(data: dict, *, allow_users=(), source: str = "<dict>") -> Cabi
         ttl = duration(table, "ttl", "1h", where)
         if not timedelta(minutes=15) <= ttl <= timedelta(hours=4):
             problems.append(f"{where}.ttl must be between 15m and 4h")
-        recipes[name] = BakeRecipe(name, script, server_type, limit, ttl)
+        interval = table.get("min_interval")
+        if isinstance(interval, str) and re.fullmatch(r"[0-9]{1,5}s", interval):
+            minimum = timedelta(seconds=int(interval[:-1]))
+        else:
+            minimum = duration(table, "min_interval", "5m", where)
+        if minimum > timedelta(hours=24):
+            problems.append(f"{where}.min_interval must be between 0s and 24h")
+        recipes[name] = BakeRecipe(name, script, server_type, limit, ttl, minimum)
 
     ts = None
     ts_table = data.get("tailscale")

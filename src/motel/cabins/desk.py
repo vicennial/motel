@@ -4,7 +4,7 @@ Called through the core's narrow sudo rule, by the housekeeping timer and by the
 the arguments AFTER the word ``cabin``. Nothing here reads the environment: paths, endpoints and credentials
 are fixed. Tests call :func:`run` with explicit paths, fakes and a caller.
 
-Verbs the sudoers rule may allow without a password: ``USER_VERBS``. ``OPERATOR_VERBS`` need root.
+Sudoers grants ``USER_VERBS`` by verb and ``bake`` by configured recipe. ``OPERATOR_VERBS`` need root.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from motel.cabins.util import (
 )
 from motel.errors import install_hint
 
-USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images", "bake")
+USER_VERBS = ("checkin", "ls", "status", "extend", "checkout", "doctor", "images")
 OPERATOR_VERBS = ("reap", "setup", "resolve")
 
 
@@ -343,6 +343,8 @@ def execute(args, *, paths: CabinPaths, caller: Caller, groups_fn=groups_of, tok
     if verb == "doctor":
         return ctl.doctor(local_checks(paths, ctl.cfg))
     if verb == "bake":
+        # The approved caller may trigger the bake, but only root owns its temporary cabin.
+        ctl.uid = 0
         if not paths.strict:
             ctl.cfg = replace(ctl.cfg, recipes={name: replace(r, script=paths.real(r.script))
                                                 for name, r in ctl.cfg.recipes.items()})

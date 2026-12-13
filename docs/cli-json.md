@@ -116,8 +116,13 @@ one was used. With `--pool NAME`, the object also carries `pool` (the pool name)
  "disk_size_gb": 40, "pruned": [4709]}
 ```
 
+The installer grants `cabin bake RECIPE --json` and its plain form separately for each configured recipe.
+The desk checks the script and every ancestor for root ownership, symlinks and group or other write access.
+A bake during the recipe's `min_interval` (default `5m`, range `0s` to `24h`) exits 3 with the remaining
+cooldown in `error`.
+
 `pruned` is empty if nothing was removed. A successful bake with incomplete rotation still exits 0 and adds
-`prune_errors`, a list of objects with `error` and, for individual deletions, `id`. Report these to the operator.
+`prune_errors`, a list of objects with `error` and, for individual deletions, `id`. This includes snapshots kept because an unreleased cabin uses them. Report these to the operator.
 The new snapshot remains available. A failed bake returns the usual error object and never rotates old snapshots.
 
 `cabin images --json` lists the images this host accepts for `--image`. Only recipe snapshots include `recipe`.

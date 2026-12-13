@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import signal
+import stat
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -11,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from cabin_fakes import World, fake_keygen, make_config, pubkey
 from test_desk import TOML, Env
-from test_pool import PoolRunner, Proc, run_cli
+from test_pool import PoolRunner, Proc, pool_store, run_cli
 
 from helpers import BASE_TOML, Fixture
 from motel import installer
@@ -71,7 +73,7 @@ def test_cleanup_still_loads_after_a_recipe_typo(tmp_path):
 def world(tmp_path):
     path = tmp_path / "build.sh"
     path.write_text("echo ready\n")
-    recipe = {"script": str(path), "server_type": "cpx52", "ttl": "45m"}
+    recipe = {"script": str(path), "server_type": "cpx52", "ttl": "45m", "min_interval": "0s"}
     w = World(str(tmp_path), cfg=make_config(recipes={"build": recipe, "other": recipe}))
     w.hz = ImageHetzner(w.clock)
     return w
@@ -92,30 +94,43 @@ def test_disabled_unknown_and_concurrent_bakes_make_no_provider_calls(world):
     assert world.hz.reads == world.hz.writes == []
 
 
-@pytest.mark.parametrize("kind", ["missing", "link", "user", "group", "world", "changed"])
+@pytest.mark.parametrize("kind", ["safe", "missing", "link", "user", "group", "world",
+                                  "parent-link", "parent-user", "parent-group", "parent-world"])
 def test_strict_checks_path_and_open_file_before_provider_calls(world, kind, monkeypatch):
     path = Path(world.cfg.recipes["build"].script)
+    parent = path.parent / "recipes"
+    parent.mkdir()
+    nested = parent / "nested"
+    nested.mkdir()
+    path = path.rename(nested / path.name)
+    cfg = replace(world.cfg, recipes={"build": replace(world.cfg.recipes["build"], script=str(path))})
+    world.cfg = cfg
     if kind == "missing":
         path.unlink()
-    elif kind == "link":
-        path.rename(path.with_suffix(".real"))
-        path.symlink_to(path.with_suffix(".real"))
-    else:
-        path.chmod({"group": 0o664, "world": 0o646}.get(kind, 0o644))
-        info = path.stat()
-        original = os.lstat
-        fake = SimpleNamespace(st_mode=info.st_mode, st_uid=123 if kind == "user" else 0)
-        monkeypatch.setattr(os, "lstat", lambda p, **kw: fake if p == str(path) else original(p, **kw))
-        if kind == "changed":
-            fstat = os.fstat
+    elif kind in ("link", "parent-link"):
+        target = path if kind == "link" else parent
+        target.symlink_to(target.rename(target.with_suffix(".real")))
+    # Model trusted ancestors (including the test runner's temporary directory) without root.
+    original = os.fstat
+    ancestor = parent.stat()
 
-            def changed(fd):
-                st = fstat(fd)
-                return SimpleNamespace(st_mode=st.st_mode, st_uid=123) if os.path.samestat(st, info) else st
+    def metadata(fd):
+        st = original(fd)
+        directory = stat.S_ISDIR(st.st_mode)
+        subject = os.path.samestat(st, ancestor) if kind.startswith("parent-") else not directory
+        mode = st.st_mode & ~0o022
+        if subject:
+            mode |= {"group": 0o020, "world": 0o002}.get(kind.split("-")[-1], 0)
+        return SimpleNamespace(st_mode=mode, st_uid=int(subject and kind.endswith("user")), st_size=st.st_size)
 
-            monkeypatch.setattr(os, "fstat", changed)
-    with pytest.raises(Guarded):
-        bake.bake_recipe(world.controller(), "build", run=Runner(world), keygen=fake_keygen)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", metadata)
+        assert desk.recipe_checks(CabinPaths(), cfg)[0]["ok"] == (kind == "safe")
+        if kind == "safe":
+            assert bake._read_script(path, strict=True) == b"echo ready\n"
+        else:
+            with pytest.raises(Guarded):
+                bake.bake_recipe(world.controller(), "build", run=Runner(world), keygen=fake_keygen)
     assert world.hz.reads == world.hz.writes == []
 
 
@@ -273,13 +288,17 @@ def test_exact_name_and_id_precede_newest_available_recipe(world):
         bake.resolve_image(ctl, "build")
 
 
-def test_sudoers_only_grants_bake_with_arguments_when_enabled():
-    assert desk.USER_VERBS == installer.CABIN_USER_VERBS and "bake" in desk.USER_VERBS
-    assert "bake" not in installer.CABIN_CLEANUP_VERBS
-    commands = installer.render_sudoers(["alice"], cabins=True).split("NOPASSWD:")[1]
-    assert [line.strip(" ,\\") for line in commands.splitlines() if "cabin bake" in line] == [installer.DESK + " cabin bake *"]
+def test_sudoers_only_grants_configured_recipes():
+    assert desk.USER_VERBS == installer.CABIN_USER_VERBS and "bake" not in desk.USER_VERBS
+    assert "cabin bake" not in installer.render_sudoers(["alice"], cabins=True)
+    names = ("video", "build")
+    commands = installer.render_sudoers(["alice"], cabins=True, cabin_recipes=names).split("NOPASSWD:")[1]
+    assert [line.strip(" ,\\") for line in commands.splitlines() if "cabin bake" in line] == [
+        f"{installer.DESK} cabin bake {name}{suffix}" for name in sorted(names) for suffix in ("", " --json")]
     for mode in (installer.CABINS_CLEANUP, installer.CABINS_OFF):
-        assert "cabin bake" not in installer.render_sudoers(["alice"], cabins=mode)
+        assert "cabin bake" not in installer.render_sudoers(["alice"], cabins=mode, cabin_recipes=names)
+    with pytest.raises(installer.Usage):
+        installer.render_sudoers(["alice"], cabins=True, cabin_recipes=["*"])
 
 
 @pytest.mark.parametrize("args", [[], ["../build"], ["123"], ["build", "--script", "/tmp/file"],
@@ -293,7 +312,7 @@ def test_client_and_desk_reject_arbitrary_arguments(tmp_path, args):
 
 def test_desk_and_cli_refresh_then_check_in_with_recipe(tmp_path, monkeypatch):
     env = Env(tmp_path)
-    Path(env.paths.config_file).write_text(TOML + RECIPE + "max_snapshots = 1\n")
+    Path(env.paths.config_file).write_text(TOML + RECIPE + 'max_snapshots = 1\nmin_interval = "0s"\n')
     Path(env.paths.real(SCRIPT)).write_text("echo ready\n")
     env.w.hz = ImageHetzner(env.w.clock)
     runner = Runner(env.w)
@@ -375,3 +394,142 @@ def test_pool_reuses_only_current_recipe_snapshot(tmp_path):
     second = run()
     assert not second["pool_hit"] and second["cabin"] != first["cabin"] and second["image"] == "build-4712"
     assert run()["pool_hit"]
+
+
+def test_recipe_config_rejects_boolean_retention_and_tailscale():
+    with pytest.raises(ConfigError, match="max_snapshots must be int"):
+        make_config(recipes={"build": {"script": SCRIPT, "max_snapshots": True}})
+    with pytest.raises(ConfigError, match="recipes requires ssh-allowlist"):
+        make_config(access="tailscale", recipes={"build": {"script": SCRIPT}})
+
+
+@pytest.mark.parametrize("interval", ["25h", "86401s", "-1s", "bad", True])
+def test_bad_min_interval(interval):
+    with pytest.raises(ConfigError, match="min_interval"):
+        make_config(recipes={"build": {"script": SCRIPT, "min_interval": interval}})
+
+
+def test_recipe_cooldown_is_per_recipe_and_expires_at_boundary(world):
+    cfg = make_config(recipes={"build": {"script": world.cfg.recipes["build"].script},
+                               "other": {"script": world.cfg.recipes["other"].script, "min_interval": "24h"}})
+    world.cfg = cfg
+    assert cfg.recipes["build"].min_interval == timedelta(minutes=5)
+    assert cfg.recipes["other"].min_interval == timedelta(days=1)
+    refresh(world)
+    writes = list(world.hz.writes)
+    with pytest.raises(PolicyRefused, match="300s remaining"):
+        refresh(world)
+    assert world.hz.writes == writes
+    refresh(world, "other")
+    world.clock.advance(seconds=300)
+    refresh(world)
+
+
+@pytest.mark.parametrize("state", ["active", "intent", "bootstrapping", "cleanup_pending"])
+def test_prune_defers_images_used_by_unreleased_leases(world, state):
+    first = refresh(world)
+    lease = world.store.load(first["lease"])
+    lease["state"] = state
+    lease["offer"]["image_id"] = first["id"]
+    world.store.save(lease)
+    refresh(world)
+    result = refresh(world)
+    assert result["pruned"] == [] and first["id"] in world.hz.images
+    assert "in use" in result["prune_errors"][0]["error"]
+    lease["state"] = "released"
+    world.store.save(lease)
+    assert first["id"] in refresh(world)["pruned"]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_signal_cleans_up_lease_and_private_key(world, sig):
+    previous = signal.getsignal(sig)
+    keys = []
+
+    def interrupt(argv, stdin, timeout):
+        keys.append(Path(argv[argv.index("-i") + 1]))
+        assert keys[0].is_file()
+        signal.raise_signal(sig)
+
+    with pytest.raises(KeyboardInterrupt):
+        bake.bake_recipe(world.controller(), "build", strict=False, run=interrupt, keygen=fake_keygen)
+    assert signal.getsignal(sig) == previous
+    assert not keys[0].exists() and not world.hz.servers
+    assert world.store.all()[0]["state"] == "released"
+
+
+def test_short_recipe_limits_setup_time(world):
+    world.cfg = replace(world.cfg, recipes={"build": replace(world.cfg.recipes["build"], ttl=timedelta(minutes=15))})
+    runner = Runner(world)
+    bake.bake_recipe(world.controller(), "build", strict=False, run=runner, keygen=fake_keygen)
+    assert runner.calls[0][2] == 600
+
+
+def test_bake_cabin_is_private_to_root(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    Path(env.paths.config_file).write_text(TOML + RECIPE)
+    Path(env.paths.real(SCRIPT)).write_text("echo ready\n")
+    env.w.hz = ImageHetzner(env.w.clock)
+    runner = Runner(env.w)
+
+    def inspect(argv, stdin, timeout):
+        if not runner.calls:
+            [lease] = json.loads(env.call("ls", "--json", uid=0, name="root")[1])["cabins"]
+            assert lease["caller_uid"] == 0
+            assert not json.loads(env.call("ls", "--json")[1])["cabins"]
+            for verb, extra in (("status", []), ("checkout", []), ("extend", ["--for", "1h"])):
+                assert env.call(verb, lease["lease_id"], *extra, "--json")[0] == 7
+        return runner(argv, stdin, timeout)
+
+    monkeypatch.setattr(bake, "run_capped", inspect)
+    assert env.call("bake", "build", "--json")[0] == 0
+    assert runner.calls
+
+
+def test_doctor_checks_exact_recipe_rules():
+    fx = Fixture(toml=BASE_TOML + '\n[cabins]\nenabled = true\ntypes = ["cpx32"]\nmax_eur_per_hour = 0.2\n' + RECIPE)
+    try:
+        sudoers = Path(fx.paths.real("/etc/sudoers.d/motel"))
+        sudoers.parent.mkdir(parents=True)
+        for names in ((), ("build",)):
+            sudoers.write_text(installer.render_sudoers(list(fx.cfg.allow_users), cabins=True, cabin_recipes=names))
+            checks = json.loads(fx.desk("doctor", "--json")[1])["checks"]
+            assert next(c["ok"] for c in checks if c["check"] == "sudoers rule matches allow_users") == bool(names)
+    finally:
+        fx.close()
+
+
+@pytest.mark.parametrize("probe", ["unknown", "failure", "exception", "malformed", "name-only", "id-only"])
+def test_pool_image_probe(tmp_path, probe):
+    runner = PoolRunner()
+    args = ["run", "--pool", "ci", "--image", "rust-ci", "--json", "--", "true"]
+    assert run_cli(tmp_path, args, runner)[0] == 0
+    store = pool_store(tmp_path)
+    [entry] = store.load_entries("ci")
+    if probe in ("name-only", "id-only"):
+        entry.pop("image_id" if probe == "name-only" else "image_name")
+        store.add_entry("ci", entry)
+
+    def invoke(argv, **kwargs):
+        if argv[0] == "/usr/bin/sudo":
+            if argv[4] == "images":
+                if probe == "failure":
+                    return Proc(5)
+                if probe == "exception":
+                    raise Unavailable("temporary failure")
+                if probe == "malformed":
+                    return Proc(0, b'{"images":[{}]}')
+                if probe == "unknown":
+                    return Proc(0, b'{"images":[]}')
+            if argv[4] == "checkin":
+                assert argv[argv.index("--image") + 1] == "rust-ci"
+        return runner(argv, **kwargs)
+
+    invoke.tree = runner.tree
+    rc, out, err, _ = run_cli(tmp_path, args, invoke)
+    if probe == "unknown":
+        assert rc == 3 and "no baked image" in json.loads(out)["error"]
+        assert len(runner.cabins) == 1
+    else:
+        assert rc == 0, err
+        assert json.loads(out.splitlines()[-1])["pool_hit"] == (probe in ("name-only", "id-only"))

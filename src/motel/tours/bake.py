@@ -35,13 +35,17 @@ ownership-guarded like every other write.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import UTC, timedelta
 
 from motel.cabins.config import BakeRecipe, valid_recipe_name
@@ -50,7 +54,7 @@ from motel.cabins.guestchan import ssh_options
 from motel.cabins.provider import IMAGE_NAME_RE
 from motel.cabins.store import atomic_write
 from motel.cabins.userdata import ssh_keygen
-from motel.cabins.util import is_pos_int, iso
+from motel.cabins.util import is_pos_int, iso, parse_iso
 
 MAX_SCRIPT_BYTES = 256 * 1024
 OUTPUT_CAP = 256 * 1024
@@ -247,21 +251,41 @@ def _tail(data: bytes, limit=1500) -> str:
     return re.sub(r"[^\x20-\x7e\n]", "?", text).strip()
 
 
-def _read_script(path, *, strict=False) -> bytes:
-    if strict:
-        from motel.cabins.desk import check_root_file
-        try:
-            check_root_file(path, private=False)
-        except OSError:
-            raise Guarded("the recipe script is missing or inaccessible") from None
+def _check_recipe_directory(fd):
+    info = os.fstat(fd)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise Guarded("recipe directories must be root-owned and not writable by others")
+
+
+def _open_recipe(path, flags):
+    parts = os.fspath(path).split("/")
+    if parts[0] or len(parts) < 2 or any(p in ("", ".", "..") for p in parts[1:]):
+        raise Guarded("the recipe script needs a normalised absolute path")
+    directory = os.O_RDONLY | os.O_DIRECTORY
+    dfd = os.open("/", directory)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        _check_recipe_directory(dfd)
+        for part in parts[1:-1]:
+            child = os.open(part, directory | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+            _check_recipe_directory(dfd)
+        return os.open(parts[-1], flags, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def _read_script(path, *, strict=False) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = _open_recipe(path, flags) if strict else os.open(path, flags)
     except OSError:
+        if strict:
+            raise Guarded("the recipe script is missing, inaccessible or reached through a link") from None
         raise Usage("the setup script cannot be read (it must be a regular file, not a link)",
                     "motel tour bake --help") from None
     try:
         info = os.fstat(fd)
-        # Check the file we actually opened too, in case the path changed after lstat.
         if strict and (info.st_uid != 0 or info.st_mode & 0o022):
             raise Guarded("the recipe script must be root-owned and not writable by others")
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SCRIPT_BYTES:
@@ -356,10 +380,13 @@ def _settle_intent(controller, lease_id, image_id=None, name=None) -> None:
 
 def _forget_image(controller, image_id) -> None:
     with controller.store.global_lock():
-        doc = _load_doc(controller)
-        if doc["images"].pop(str(image_id), None) is not None:
-            _write_doc(controller, doc)
-            controller.store.ledger("tour_image_forgotten", image=image_id)
+        _forget_locked(controller, _load_doc(controller), image_id)
+
+
+def _forget_locked(controller, doc, image_id):
+    if doc["images"].pop(str(image_id), None) is not None:
+        _write_doc(controller, doc)
+        controller.store.ledger("tour_image_forgotten", image=image_id)
 
 
 def _intent_matches(doc, labels) -> str | None:
@@ -410,11 +437,40 @@ def _prune(controller, recipe: BakeRecipe, result: dict) -> None:
         return
     for row in rows[recipe.max_snapshots:]:
         try:
-            delete(controller, row["id"])
+            # Serialize the last lease check and provider delete with creation of new intents.
+            with controller.store.global_lock():
+                leases = controller.store.all()
+                if any(rec.get("state") == "unreadable" for rec in leases):
+                    raise Guarded("cannot verify image usage")
+                if any(rec.get("state") != "released" and (rec.get("offer") or {}).get("image_id") == row["id"]
+                       for rec in leases):
+                    result.setdefault("prune_errors", []).append({"id": row["id"], "error": "image in use by a cabin"})
+                    continue
+                doc = _load_doc(controller)
+                if doc["images"].get(str(row["id"]), {}).get("recipe") != recipe.name:
+                    raise Guarded("recipe image record changed")
+                _delete_snapshot(controller, row["id"])
+                _forget_locked(controller, doc, row["id"])
         except Exception as exc:
             result.setdefault("prune_errors", []).append({"id": row["id"], "error": type(exc).__name__})
         else:
             result["pruned"].append(row["id"])
+
+
+def _check_cooldown(controller, recipe):
+    now = controller.clock()
+    remaining = timedelta()
+    for row in _load_records(controller).values():
+        if row.get("recipe") != recipe.name:
+            continue
+        try:
+            recorded = parse_iso(row.get("recorded_at") or row.get("created"))
+            remaining = max(remaining, recipe.min_interval - (now - recorded))
+        except (TypeError, ValueError):
+            raise Guarded("invalid recipe image timestamp") from None
+    if remaining:
+        raise PolicyRefused(f"recipe {recipe.name} cooldown: {math.ceil(remaining.total_seconds())}s remaining",
+                            f"motel cabin bake {recipe.name}")
 
 
 def bake_recipe(controller, recipe_name: str, *, strict=True, setup_timeout_s=SETUP_TIMEOUT_S, run=None,
@@ -427,6 +483,9 @@ def bake_recipe(controller, recipe_name: str, *, strict=True, setup_timeout_s=SE
     if recipe is None:
         raise NotFound(f"no cabin bake recipe named {recipe_name}", "motel cabin doctor")
     with controller.store.recipe_lock(recipe_name):
+        if recipe.min_interval:
+            _check_cooldown(controller, recipe)
+        setup_timeout_s = min(setup_timeout_s, max(60, int(recipe.ttl.total_seconds()) - 300))
         image = bake(controller, recipe.script, None, recipe=recipe.name, strict=strict,
                      server_type=recipe.server_type, ttl=recipe.ttl, setup_timeout_s=setup_timeout_s,
                      run=run, keygen=keygen)
@@ -435,6 +494,28 @@ def bake_recipe(controller, recipe_name: str, *, strict=True, setup_timeout_s=SE
         return result
 
 
+@contextmanager
+def _bake_signals():
+    previous = {}
+    interrupted = False
+
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        if not interrupted:  # A second relayed signal must not interrupt checkout.
+            interrupted = True
+            raise KeyboardInterrupt
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                previous[sig] = signal.signal(sig, interrupt)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@_bake_signals()
 def bake(controller, setup_script_path, name, *, server_type=None, ttl=DEFAULT_TTL, owner=BAKE_OWNER,
          setup_timeout_s=SETUP_TIMEOUT_S, run=None, keygen=ssh_keygen, recipe=None, strict=True) -> dict:
     """Build the tour image ``name`` from a fresh cabin plus ``setup_script_path``. Returns a record::
@@ -593,6 +674,18 @@ def delete(controller, image_id) -> dict:
         pending = _intent_matches(doc, labels)
         if pending is None:
             raise Guarded(f"image {image_id} has no creation record on this host; refusing to delete it")
+    deleted = _delete_snapshot(controller, image_id)
+    _forget_image(controller, image_id)
+    if pending is not None:
+        _settle_intent(controller, pending)
+    result = {"schema": "motel/tour-image/v1", "id": image_id, "deleted": True}
+    if not deleted:
+        result["already_gone"] = True
+    return result
+
+
+def _delete_snapshot(controller, image_id):
+    """The caller has verified the local record. The provider rechecks ownership labels."""
     try:
         controller.hz.delete_image(image_id)
     except GuardRefused as exc:
@@ -600,14 +693,8 @@ def delete(controller, image_id) -> dict:
     except ApiError as exc:
         if exc.status != 404:
             raise
-        _forget_image(controller, image_id)             # already gone at the provider: drop the stale record
-        if pending is not None:
-            _settle_intent(controller, pending)
-        return {"schema": "motel/tour-image/v1", "id": image_id, "deleted": True, "already_gone": True}
-    _forget_image(controller, image_id)
-    if pending is not None:
-        _settle_intent(controller, pending)
-    return {"schema": "motel/tour-image/v1", "id": image_id, "deleted": True}
+        return False
+    return True
 
 
 # --- what an ordinary cabin user may start from ----------------------------------------------------------------------

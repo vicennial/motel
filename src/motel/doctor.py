@@ -130,6 +130,7 @@ def run_doctor(paths: Paths, build, concierge_health=None) -> dict:
         from motel.installer import (
             CABINS_ON,
             cabin_mode,
+            cabin_recipes_from_data,
             cabin_state_exists,
             load_existing_config,
             render_sudoers,
@@ -138,7 +139,8 @@ def run_doctor(paths: Paths, build, concierge_health=None) -> dict:
         )
         sudoers = paths.real("/etc/sudoers.d/motel")
         # the same rule the installer uses: disabling cabins keeps the reaper and the verbs that end a cabin
-        cabins_on = cabin_mode(load_existing_config(paths.config_file),
+        raw_config = load_existing_config(paths.config_file)
+        cabins_on = cabin_mode(raw_config,
                                state_exists=cabin_state_exists(paths.real("/var/lib/motel/cabins"),
                                                                paths.real("/etc/motel/cabins-receipt.json")))
         if ctx.cfg.cabins_problem:
@@ -148,7 +150,6 @@ def run_doctor(paths: Paths, build, concierge_health=None) -> dict:
             for item in recipe_checks(paths, ctx.cfg.cabins):
                 check(item["check"], "ok" if item["ok"] else "fail", item["detail"])
         # the installer's rule, from the raw file: an invalid [tours] table must not also look like a sudoers mismatch
-        raw_config = load_existing_config(paths.config_file)
         tours_on = tours_mode(raw_config, cabins=cabins_on,
                               state_exists=cabin_state_exists(paths.real("/var/lib/motel/tours"),
                                                               paths.real("/etc/motel/tours-receipt.json")))
@@ -159,7 +160,8 @@ def run_doctor(paths: Paths, build, concierge_health=None) -> dict:
         try:
             with open(sudoers, encoding="utf-8") as handle:
                 installed = handle.read()
-            same = installed == render_sudoers(list(ctx.cfg.allow_users), cabins=cabins_on, tours=tours_on)
+            same = installed == render_sudoers(list(ctx.cfg.allow_users), cabins=cabins_on, tours=tours_on,
+                                               cabin_recipes=cabin_recipes_from_data(raw_config))
             check("sudoers rule matches allow_users", "ok" if same else "fail",
                   sudoers if same else f"{sudoers} differs from what install.sh renders from allow_users; run: {INSTALL_HINT}")
         except OSError:
